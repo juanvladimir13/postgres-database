@@ -28,6 +28,24 @@ class TestModel extends Model
         $this->ORDER_BY_COLUMNS = $columns;
     }
 
+    /** @param list<string> $columns */
+    public function setGuardedColumns(array $columns): void
+    {
+        $this->GUARDED_COLUMNS = $columns;
+    }
+
+    /** @param list<string> $columns */
+    public function setHiddenColumns(array $columns): void
+    {
+        $this->HIDDEN_COLUMNS = $columns;
+    }
+
+    /** @param list<string> $columns */
+    public function setAllowedColumns(array $columns): void
+    {
+        $this->ALLOWED_COLUMNS = $columns;
+    }
+
     public function setId(int $id): void
     {
         $this->id = $id;
@@ -84,6 +102,15 @@ class ModelTest extends TestCase
             ['name' => 123]
         );
         $this->assertSame('fallback', $result['name']);
+    }
+
+    public function testExtractDataValuesStringStripsNulAndAppliesMaxLength(): void
+    {
+        $result = Model::extractDataValues(
+            ['name' => ['datatype' => DataType::STRING, 'max_length' => 5]],
+            ['name' => "ab\0cdefg"]
+        );
+        $this->assertSame('abcde', $result['name']);
     }
 
     public function testExtractDataValuesInt(): void
@@ -230,17 +257,23 @@ class ModelTest extends TestCase
                 'd2' => ['datatype' => DataType::DATE],
                 'd3' => ['datatype' => DataType::DATE, 'default' => '2024-05-01'],
                 'd4' => ['datatype' => DataType::DATE, 'nullable' => true],
+                'd5' => ['datatype' => DataType::DATE],
+                'd6' => ['datatype' => DataType::DATE],
             ],
             [
                 'd1' => '2024-01-15',
                 'd2' => new \DateTimeImmutable('2024-02-20 14:30:00'),
-                'd3' => 'not-a-date',
+                'd3' => '2024-02-31',
+                'd5' => '+1000 years',
+                'd6' => 'yesterday',
             ]
         );
         $this->assertSame('2024-01-15', $result['d1']);
         $this->assertSame('2024-02-20', $result['d2']);
         $this->assertSame('2024-05-01', $result['d3']);
         $this->assertNull($result['d4']);
+        $this->assertSame('', $result['d5']);
+        $this->assertSame('', $result['d6']);
     }
 
     public function testExtractDataValuesDatetime(): void
@@ -250,15 +283,18 @@ class ModelTest extends TestCase
                 'ts1' => ['datatype' => DataType::DATETIME],
                 'ts2' => ['datatype' => DataType::DATETIME],
                 'ts3' => ['datatype' => DataType::DATETIME, 'nullable' => true],
+                'ts4' => ['datatype' => DataType::DATETIME],
             ],
             [
                 'ts1' => '2024-01-15 10:30:00',
                 'ts2' => new \DateTimeImmutable('2024-03-10 08:15:45'),
+                'ts4' => '2024-01-15T10:30:00+00:00',
             ]
         );
         $this->assertSame('2024-01-15 10:30:00', $result['ts1']);
         $this->assertSame('2024-03-10 08:15:45', $result['ts2']);
         $this->assertNull($result['ts3']);
+        $this->assertSame('2024-01-15 10:30:00', $result['ts4']);
     }
 
     public function testExtractDataValuesArray(): void
@@ -268,16 +304,19 @@ class ModelTest extends TestCase
                 'tags' => ['datatype' => DataType::ARRAY],
                 'from_json' => ['datatype' => DataType::ARRAY],
                 'fallback' => ['datatype' => DataType::ARRAY, 'default' => ['x']],
+                'too_deep' => ['datatype' => DataType::ARRAY, 'max_depth' => 2],
             ],
             [
                 'tags' => ['a', 'b'],
                 'from_json' => '["c","d"]',
                 'fallback' => 'a,b',
+                'too_deep' => '[[[1]]]',
             ]
         );
         $this->assertSame(['a', 'b'], $result['tags']);
         $this->assertSame(['c', 'd'], $result['from_json']);
         $this->assertSame(['x'], $result['fallback']);
+        $this->assertSame([], $result['too_deep']);
     }
 
     public function testExtractDataValuesJson(): void
@@ -288,18 +327,27 @@ class ModelTest extends TestCase
                 'from_array' => ['datatype' => DataType::JSON],
                 'invalid' => ['datatype' => DataType::JSON],
                 'with_default' => ['datatype' => DataType::JSON, 'default' => ['ok' => true]],
+                'inf_value' => ['datatype' => DataType::JSON],
+                'bad_utf8' => ['datatype' => DataType::JSON],
+                'too_deep' => ['datatype' => DataType::JSON, 'max_depth' => 2],
             ],
             [
                 'meta' => '{"key":"value"}',
                 'from_array' => ['a' => 1],
                 'invalid' => '{bad json',
                 'with_default' => 'invalid',
+                'inf_value' => ['v' => INF],
+                'bad_utf8' => ["\xB1\x31"],
+                'too_deep' => '{"a":{"b":{"c":1}}}',
             ]
         );
         $this->assertSame('{"key":"value"}', $result['meta']);
         $this->assertSame('{"a":1}', $result['from_array']);
         $this->assertSame('{}', $result['invalid']);
         $this->assertSame('{"ok":true}', $result['with_default']);
+        $this->assertSame('{}', $result['inf_value']);
+        $this->assertSame('{}', $result['bad_utf8']);
+        $this->assertSame('{}', $result['too_deep']);
     }
 
     public function testExtractDataValuesObject(): void
@@ -313,12 +361,14 @@ class ModelTest extends TestCase
                 'from_array' => ['datatype' => DataType::OBJECT],
                 'from_json' => ['datatype' => DataType::OBJECT],
                 'empty' => ['datatype' => DataType::OBJECT],
+                'too_deep' => ['datatype' => DataType::OBJECT, 'max_depth' => 2],
             ],
             [
                 'obj' => $std,
                 'from_array' => ['k' => 'v'],
                 'from_json' => '{"n":1}',
                 'empty' => 'not-an-object',
+                'too_deep' => '{"a":{"b":{"c":1}}}',
             ]
         );
         $this->assertSame($std, $result['obj']);
@@ -327,6 +377,7 @@ class ModelTest extends TestCase
         $this->assertInstanceOf(\stdClass::class, $result['from_json']);
         $this->assertSame(1, $result['from_json']->n);
         $this->assertInstanceOf(\stdClass::class, $result['empty']);
+        $this->assertEquals(new \stdClass(), $result['too_deep']);
     }
 
     public function testExtractDataValuesWithDefaultWhenMissing(): void
@@ -376,14 +427,79 @@ class ModelTest extends TestCase
         $this->assertSame(30, $model->getValues()['age']);
     }
 
+    // --- GUARDED / ALLOWED / HIDDEN columns ---
+
+    public function testGuardedColumnsBlockMassAssignment(): void
+    {
+        $model = new TestModel();
+        $model->setValues(['id' => 99, 'soft_delete' => true, 'editable' => false]);
+        $this->assertSame(['error' => 'No values provided'], $model->save());
+        $this->assertFalse($model->update(['id' => 99, 'soft_delete' => true], ['id' => 1]));
+        $this->assertSame(
+            ['error' => 'No values provided'],
+            $model->updateAndFind(['editable' => false], ['id' => 1], 1)
+        );
+    }
+
+    public function testAllowedColumnsRejectUnauthorizedColumn(): void
+    {
+        $model = new TestModel();
+        $model->setAllowedColumns(['name', 'email']);
+
+        $this->assertSame([], $model->find(1));
+        $this->assertSame([], $model->find('Alice', 'name'));
+
+        $this->expectException(\InvalidArgumentException::class);
+        $model->find('hash', 'password_hash');
+    }
+
+    public function testAllowedColumnsRejectUnauthorizedSaveByIdColumn(): void
+    {
+        $model = new TestModel();
+        $model->setAllowedColumns(['name']);
+
+        $this->expectException(\InvalidArgumentException::class);
+        $model->saveById(1, 'password_hash', ['name' => 'Alice']);
+    }
+
+    public function testAllowedColumnsRejectUnauthorizedOrderBy(): void
+    {
+        $model = new TestModel();
+        $model->setAllowedColumns(['name']);
+        $model->setOrderByColumns('password_hash DESC');
+
+        $this->expectException(\InvalidArgumentException::class);
+        $model->findAll();
+    }
+
+    public function testHiddenColumnsAreStripped(): void
+    {
+        $model = new TestModel();
+        $model->setHiddenColumns(['password_hash', 'api_token']);
+
+        $method = new \ReflectionMethod(Model::class, 'stripHiddenColumns');
+        $filtered = $method->invoke($model, [
+            'id' => 1,
+            'name' => 'Alice',
+            'password_hash' => 'secret',
+            'api_token' => 'tok',
+        ]);
+
+        $this->assertSame(['id' => 1, 'name' => 'Alice'], $filtered);
+    }
+
     // --- save / saveById / updateAndFind offline ---
 
-    public function testSaveReturnsErrorWithoutInitializedIdErrorWhenOffline(): void
+    public function testSaveReturnsGenericErrorWhenOfflineAndDetailedInDebugMode(): void
     {
         $model = new TestModel();
         $model->setValues(['name' => 'Alice']);
+        $this->assertSame(['error' => 'Database operation failed'], $model->save());
+
+        Postgres::setDebugErrors(true);
         $result = $model->save();
         $this->assertArrayHasKey('error', $result);
+        $this->assertNotSame('Database operation failed', $result['error']);
         $this->assertNotSame('', $result['error']);
     }
 
@@ -393,20 +509,22 @@ class ModelTest extends TestCase
         $this->assertSame(['error' => 'No values provided'], $model->save());
     }
 
-    public function testSaveByIdReturnsErrorWhenOffline(): void
+    public function testSaveByIdReturnsPublicErrorWhenOffline(): void
     {
         $model = new TestModel();
-        $result = $model->saveById(0, 'custom_id', ['name' => 'Alice']);
-        $this->assertArrayHasKey('error', $result);
-        $this->assertNotSame('', $result['error']);
+        $this->assertSame(
+            ['error' => 'Database operation failed'],
+            $model->saveById(0, 'custom_id', ['name' => 'Alice'])
+        );
     }
 
-    public function testUpdateAndFindReturnsErrorWhenOffline(): void
+    public function testUpdateAndFindReturnsPublicErrorWhenOffline(): void
     {
         $model = new TestModel();
-        $result = $model->updateAndFind(['name' => 'Bob'], ['id' => 1], 1);
-        $this->assertArrayHasKey('error', $result);
-        $this->assertNotSame('', $result['error']);
+        $this->assertSame(
+            ['error' => 'Database operation failed'],
+            $model->updateAndFind(['name' => 'Bob'], ['id' => 1], 1)
+        );
     }
 
     // --- find / findAll offline ---

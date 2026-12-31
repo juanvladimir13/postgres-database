@@ -9,14 +9,23 @@ declare(strict_types=1);
 
 namespace PGDatabase;
 
+use Psr\Log\LoggerInterface;
+
 class Postgres
 {
+    private const MAX_IDENTIFIER_LENGTH = 63;
+    private const PUBLIC_ERROR_MESSAGE = 'Database operation failed';
+
     private \PgSql\Connection|false $connection = false;
     private string $lastConnectionError = '';
     private static ?self $database = null;
+    private static ?LoggerInterface $logger = null;
+    private static bool $debugErrors = false;
 
     private function __construct()
     {
+        $dsn = Dotenv::connectionStringPg();
+
         $capturedError = '';
         \set_error_handler(static function (int $severity, string $message) use (&$capturedError): bool {
             $capturedError = $message;
@@ -24,18 +33,53 @@ class Postgres
         });
 
         try {
-            $resource = \pg_connect(Dotenv::connectionStringPg());
+            $resource = \pg_connect($dsn);
         } finally {
             \restore_error_handler();
         }
 
         if ($resource instanceof \PgSql\Connection) {
             $this->connection = $resource;
+            $timeoutMs = Dotenv::statementTimeoutMs();
+            if ($timeoutMs !== null) {
+                $timeoutResult = @\pg_query_params(
+                    $resource,
+                    \sprintf('SET statement_timeout = %d', $timeoutMs),
+                    []
+                );
+                if ($timeoutResult instanceof \PgSql\Result) {
+                    \pg_free_result($timeoutResult);
+                } else {
+                    self::logQueryError($resource, 'set_statement_timeout');
+                }
+            }
             return;
         }
 
         $this->connection = false;
         $this->lastConnectionError = $capturedError !== '' ? $capturedError : 'Unable to connect to PostgreSQL server';
+        self::$logger?->error('PostgreSQL connection failed', [
+            'dsn' => Dotenv::redactedConnectionString(),
+            'error' => $this->lastConnectionError,
+        ]);
+    }
+
+    public static function setLogger(?LoggerInterface $logger): void
+    {
+        self::$logger = $logger;
+    }
+
+    public static function setDebugErrors(bool $enabled): void
+    {
+        self::$debugErrors = $enabled;
+    }
+
+    private static function logQueryError(\PgSql\Connection $conn, string $operation): void
+    {
+        self::$logger?->error('PostgreSQL query failed', [
+            'operation' => $operation,
+            'error' => \pg_last_error($conn),
+        ]);
     }
 
     private static function getInstance(): self
@@ -72,8 +116,8 @@ class Postgres
 
     public static function quoteIdentifier(string $identifier): string
     {
-        if ($identifier === '' || \str_contains($identifier, "\0")) {
-            throw new \InvalidArgumentException('Identifier cannot be empty or contain NUL bytes.');
+        if ($identifier === '' || \preg_match('/[\x00-\x1F\x7F]/', $identifier) === 1) {
+            throw new \InvalidArgumentException('Identifier cannot be empty or contain control characters.');
         }
 
         $parts = \explode('.', $identifier);
@@ -82,6 +126,10 @@ class Postgres
         foreach ($parts as $part) {
             if ($part === '') {
                 throw new \InvalidArgumentException('Identifier contains an empty segment.');
+            }
+
+            if (\strlen($part) > self::MAX_IDENTIFIER_LENGTH) {
+                throw new \InvalidArgumentException('Identifier segment exceeds PostgreSQL 63-byte limit.');
             }
 
             $quoted[] = '"' . \str_replace('"', '""', $part) . '"';
@@ -122,8 +170,9 @@ class Postgres
             return [];
         }
 
-        $resource = @\pg_query($conn, $query);
+        $resource = @\pg_query_params($conn, $query, []);
         if (!$resource instanceof \PgSql\Result) {
+            self::logQueryError($conn, 'fetchAll');
             return [];
         }
 
@@ -151,6 +200,7 @@ class Postgres
 
         $resource = @\pg_query_params($conn, $query, self::normalizeParams($params));
         if (!$resource instanceof \PgSql\Result) {
+            self::logQueryError($conn, 'fetchAllParams');
             return [];
         }
 
@@ -200,6 +250,7 @@ class Postgres
 
         $result = @\pg_query_params($conn, $sql, self::normalizeParams(\array_values($dataAssocArray)));
         if (!$result instanceof \PgSql\Result) {
+            self::logQueryError($conn, 'insert');
             return 0;
         }
 
@@ -254,6 +305,7 @@ class Postgres
 
         $result = @\pg_query_params($conn, $sql, self::normalizeParams($params));
         if (!$result instanceof \PgSql\Result) {
+            self::logQueryError($conn, 'update');
             return false;
         }
 
@@ -292,6 +344,7 @@ class Postgres
 
         $result = @\pg_query_params($conn, $sql, self::normalizeParams($params));
         if (!$result instanceof \PgSql\Result) {
+            self::logQueryError($conn, 'delete');
             return false;
         }
 
@@ -300,6 +353,64 @@ class Postgres
         } finally {
             \pg_free_result($result);
         }
+    }
+
+    public static function beginTransaction(): bool
+    {
+        return self::executeTransactionCommand('BEGIN', 'beginTransaction');
+    }
+
+    public static function commit(): bool
+    {
+        return self::executeTransactionCommand('COMMIT', 'commit');
+    }
+
+    public static function rollback(): bool
+    {
+        return self::executeTransactionCommand('ROLLBACK', 'rollback');
+    }
+
+    /**
+     * @template T
+     * @param callable(): T $callback
+     * @return T
+     */
+    public static function transaction(callable $callback): mixed
+    {
+        if (!self::beginTransaction()) {
+            throw new \RuntimeException(self::getPublicError());
+        }
+
+        try {
+            $result = $callback();
+        } catch (\Throwable $e) {
+            self::rollback();
+            throw $e;
+        }
+
+        if (!self::commit()) {
+            self::rollback();
+            throw new \RuntimeException(self::getPublicError());
+        }
+
+        return $result;
+    }
+
+    private static function executeTransactionCommand(string $sql, string $operation): bool
+    {
+        $conn = self::getInstance()->getActiveConnection();
+        if ($conn === null) {
+            return false;
+        }
+
+        $result = @\pg_query_params($conn, $sql, []);
+        if (!$result instanceof \PgSql\Result) {
+            self::logQueryError($conn, $operation);
+            return false;
+        }
+
+        \pg_free_result($result);
+        return true;
     }
 
     /**
@@ -344,6 +455,8 @@ class Postgres
     public static function reset(): void
     {
         self::close();
+        self::$logger = null;
+        self::$debugErrors = false;
     }
 
     public static function getError(): string
@@ -358,5 +471,10 @@ class Postgres
         }
 
         return \pg_last_error($conn);
+    }
+
+    public static function getPublicError(): string
+    {
+        return self::$debugErrors ? self::getError() : self::PUBLIC_ERROR_MESSAGE;
     }
 }

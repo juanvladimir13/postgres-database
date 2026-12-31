@@ -6,6 +6,7 @@ namespace Tests;
 
 use PGDatabase\Postgres;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\AbstractLogger;
 
 class PostgresTest extends TestCase
 {
@@ -17,6 +18,7 @@ class PostgresTest extends TestCase
         \putenv('DB_SECURITY_ENVIRONMENT=true');
         \putenv('DB_HOST=127.0.0.1');
         \putenv('DB_PORT=5432');
+        \putenv('DB_PASSWORD=top-secret-pass');
     }
 
     protected function tearDown(): void
@@ -25,6 +27,7 @@ class PostgresTest extends TestCase
         \putenv('DB_SECURITY_ENVIRONMENT');
         \putenv('DB_HOST');
         \putenv('DB_PORT');
+        \putenv('DB_PASSWORD');
     }
 
     public function testIsConnectedReturnsFalseWhenNoDbAvailable(): void
@@ -37,6 +40,52 @@ class PostgresTest extends TestCase
         $this->assertSame('', Postgres::getError());
         $this->assertFalse(Postgres::isConnected());
         $this->assertNotSame('', Postgres::getError());
+    }
+
+    public function testGetPublicErrorMasksDetailsUnlessDebugEnabled(): void
+    {
+        $this->assertFalse(Postgres::isConnected());
+        $this->assertSame('Database operation failed', Postgres::getPublicError());
+
+        Postgres::setDebugErrors(true);
+        $this->assertSame(Postgres::getError(), Postgres::getPublicError());
+        $this->assertNotSame('Database operation failed', Postgres::getPublicError());
+    }
+
+    public function testLoggerCapturesConnectionFailureWithRedactedDsn(): void
+    {
+        $records = [];
+        $logger = new class ($records) extends AbstractLogger {
+            /** @var array<int, array{level: mixed, message: string, context: array<mixed>}> */
+            private array $records;
+
+            /** @param array<int, array{level: mixed, message: string, context: array<mixed>}> $records */
+            public function __construct(array &$records)
+            {
+                $this->records = &$records;
+            }
+
+            /**
+             * @param array<mixed> $context
+             */
+            public function log(mixed $level, mixed $message, array $context = []): void
+            {
+                $this->records[] = [
+                    'level' => $level,
+                    'message' => \is_scalar($message) || $message instanceof \Stringable ? (string) $message : '',
+                    'context' => $context,
+                ];
+            }
+        };
+
+        Postgres::setLogger($logger);
+        $this->assertFalse(Postgres::isConnected());
+        $this->assertCount(1, $records);
+        $this->assertSame('error', $records[0]['level']);
+        $this->assertSame('PostgreSQL connection failed', $records[0]['message']);
+        $dsn = (string) ($records[0]['context']['dsn'] ?? '');
+        $this->assertStringContainsString('password=***', $dsn);
+        $this->assertStringNotContainsString('top-secret-pass', $dsn);
     }
 
     public function testCloseIsSafeBeforeAndAfterFailedConnection(): void
@@ -76,11 +125,24 @@ class PostgresTest extends TestCase
         $this->assertFalse(Postgres::delete('users', ['id' => 1]));
     }
 
+    public function testTransactionMethodsFailSafelyWhenNotConnected(): void
+    {
+        $this->assertFalse(Postgres::beginTransaction());
+        $this->assertFalse(Postgres::commit());
+        $this->assertFalse(Postgres::rollback());
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Database operation failed');
+        Postgres::transaction(static fn (): bool => true);
+    }
+
     public function testQuoteIdentifierHandlesSimpleSchemaAndQuotes(): void
     {
+        $maxLen = \str_repeat('a', 63);
         $this->assertSame('"users"', Postgres::quoteIdentifier('users'));
         $this->assertSame('"public"."users"', Postgres::quoteIdentifier('public.users'));
         $this->assertSame('"user""name"', Postgres::quoteIdentifier('user"name'));
+        $this->assertSame('"' . $maxLen . '"', Postgres::quoteIdentifier($maxLen));
     }
 
     public function testQuoteIdentifierRejectsEmptyAndNul(): void
@@ -89,10 +151,16 @@ class PostgresTest extends TestCase
         Postgres::quoteIdentifier('');
     }
 
-    public function testQuoteIdentifierRejectsNulByte(): void
+    public function testQuoteIdentifierRejectsControlCharacters(): void
     {
         $this->expectException(\InvalidArgumentException::class);
-        Postgres::quoteIdentifier("users\0extra");
+        Postgres::quoteIdentifier("users\nDROP TABLE users");
+    }
+
+    public function testQuoteIdentifierRejectsIdentifierLongerThan63Bytes(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        Postgres::quoteIdentifier(\str_repeat('a', 64));
     }
 
     public function testNormalizeParamsConvertsBooleans(): void

@@ -11,12 +11,13 @@
             "homepage": "https://juanvladimir13.web.app/"
         }
     ],
-    "minimum-stability": "dev",
+    "minimum-stability": "stable",
     "prefer-stable": true,
     "require": {
         "php": "^8.4",
         "ext-pgsql": "*",
-        "ext-mbstring": "*"
+        "ext-mbstring": "*",
+        "psr/log": "^3.0"
     },
     "require-dev": {
         "phpstan/phpstan": "^2.1",
