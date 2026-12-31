@@ -24,11 +24,7 @@ class TransactionContext
     /** @var array<string, mixed> */
     private array $metadata;
 
-    /** @var list<self> */
-    private static array $stack = [];
-    /** @var array<string, self> */
-    private static array $byId = [];
-    private static ?string $processEmail = null;
+    private static ?TransactionContextRegistry $defaultRegistry = null;
 
     /**
      * @param array<string, mixed> $origin
@@ -48,6 +44,28 @@ class TransactionContext
         $this->status = TransactionStatus::STARTED;
         $this->email = $email;
         $this->metadata = $metadata;
+    }
+
+    /**
+     * @param array<string, mixed> $origin
+     * @param array<string, mixed> $metadata
+     */
+    public static function create(
+        string $processName,
+        array $origin = [],
+        array $metadata = [],
+        ?string $email = null
+    ): self {
+        return new self($processName, $origin, $metadata, $email);
+    }
+
+    public static function defaultRegistry(): TransactionContextRegistry
+    {
+        if (!self::$defaultRegistry instanceof TransactionContextRegistry) {
+            self::$defaultRegistry = new TransactionContextRegistry();
+        }
+
+        return self::$defaultRegistry;
     }
 
     public static function generateUuidV4(): string
@@ -72,76 +90,47 @@ class TransactionContext
      */
     public static function start(string $processName, array $origin = [], array $metadata = []): self
     {
-        $email = self::$stack === [] ? self::$processEmail : self::$stack[0]->email;
-        if (self::$stack === []) {
-            self::$processEmail = null;
-        }
-
-        $context = new self($processName, $origin, $metadata, $email);
-        self::$stack[] = $context;
-        self::$byId[$context->transactionId] = $context;
-
-        return $context;
+        return self::defaultRegistry()->start($processName, $origin, $metadata);
     }
 
     public static function getActive(): ?self
     {
-        if (self::$stack === []) {
-            return null;
-        }
-
-        return self::$stack[\count(self::$stack) - 1];
+        return self::defaultRegistry()->getActive();
     }
 
     public static function getById(string $transactionId): ?self
     {
-        return self::$byId[$transactionId] ?? null;
+        return self::defaultRegistry()->getById($transactionId);
     }
 
     public static function resolve(?string $transactionId = null): ?self
     {
-        if ($transactionId !== null) {
-            return self::getById($transactionId);
-        }
-
-        return self::getActive();
+        return self::defaultRegistry()->resolve($transactionId);
     }
 
     public static function bindProcessEmail(string $email): void
     {
-        self::$processEmail = $email;
+        self::defaultRegistry()->bindProcessEmail($email);
     }
 
     public static function getProcessEmail(): ?string
     {
-        return self::$processEmail;
+        return self::defaultRegistry()->getProcessEmail();
     }
 
     public static function clearProcessEmail(): void
     {
-        self::$processEmail = null;
+        self::defaultRegistry()->clearProcessEmail();
     }
 
     public static function close(self $context, TransactionStatus $finalStatus): void
     {
-        $context->status = $finalStatus;
-        unset(self::$byId[$context->transactionId]);
-
-        $filtered = [];
-        foreach (self::$stack as $item) {
-            if ($item->transactionId !== $context->transactionId) {
-                $filtered[] = $item;
-            }
-        }
-
-        self::$stack = $filtered;
+        self::defaultRegistry()->close($context, $finalStatus);
     }
 
     public static function reset(): void
     {
-        self::$stack = [];
-        self::$byId = [];
-        self::$processEmail = null;
+        self::defaultRegistry()->reset();
     }
 
     public function getTransactionId(): string

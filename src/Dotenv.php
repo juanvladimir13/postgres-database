@@ -9,7 +9,12 @@ declare(strict_types=1);
 
 namespace PGDatabase;
 
-class Dotenv
+use PGDatabase\Config\DatabaseConfig;
+use PGDatabase\Config\DotenvParser;
+use PGDatabase\Config\LibpqDsnBuilder;
+use PGDatabase\Contracts\ConnectionConfigProvider;
+
+class Dotenv implements ConnectionConfigProvider
 {
     private const DEFAULT_DATABASE = 'postgres';
     private const DEFAULT_PASSWORD = '';
@@ -21,28 +26,181 @@ class Dotenv
     private const DEFAULT_CONNECT_TIMEOUT = '5';
 
     /** @var list<string> */
-    private const VALID_SSL_MODES = [
-        'disable',
-        'allow',
-        'prefer',
-        'require',
-        'verify-ca',
-        'verify-full',
+    private const CONFIG_KEYS = [
+        'DB_DATABASE',
+        'DB_HOST',
+        'DB_PORT',
+        'DB_USERNAME',
+        'DB_SSLMODE',
+        'DB_CONNECT_TIMEOUT',
+        'DB_SSLROOTCERT',
+        'DB_SSLCERT',
+        'DB_SSLKEY',
+        'DB_STATEMENT_TIMEOUT',
     ];
 
     private static ?string $envFilePath = null;
+    private static ?self $defaultInstance = null;
+
+    public function __construct(
+        private readonly ?string $instanceEnvFilePath = null
+    ) {
+    }
 
     public static function setEnvFile(?string $path): void
     {
         self::$envFilePath = $path;
+        self::$defaultInstance = null;
     }
 
     public static function reset(): void
     {
         self::$envFilePath = null;
+        self::$defaultInstance = null;
     }
 
-    private static function getEnvValue(string $key): ?string
+    public static function provider(): ConnectionConfigProvider
+    {
+        if (!self::$defaultInstance instanceof self) {
+            self::$defaultInstance = new self(self::$envFilePath);
+        }
+
+        return self::$defaultInstance;
+    }
+
+    #[\Override]
+    public function loadConfig(): DatabaseConfig
+    {
+        if (\strtolower($this->getEnvValue('DB_SECURITY_ENVIRONMENT') ?? '') === 'true') {
+            return $this->loadFromEnvironment();
+        }
+
+        return $this->loadFromDotenvFile();
+    }
+
+    #[\Override]
+    public function getConnectionString(): string
+    {
+        return LibpqDsnBuilder::build($this->loadConfig(), false);
+    }
+
+    #[\Override]
+    public function getRedactedConnectionString(): string
+    {
+        return LibpqDsnBuilder::build($this->loadConfig(), true);
+    }
+
+    #[\Override]
+    public function getStatementTimeoutMs(): ?int
+    {
+        return $this->loadConfig()->statementTimeoutMs();
+    }
+
+    public static function connectionStringPg(): string
+    {
+        return self::provider()->getConnectionString();
+    }
+
+    public static function redactedConnectionString(): string
+    {
+        return self::provider()->getRedactedConnectionString();
+    }
+
+    public static function statementTimeoutMs(): ?int
+    {
+        return self::provider()->getStatementTimeoutMs();
+    }
+
+    private function loadFromEnvironment(): DatabaseConfig
+    {
+        $envValues = [];
+        foreach ([...self::CONFIG_KEYS, 'DB_PASSWORD'] as $key) {
+            $val = $this->getEnvValue($key);
+            if ($val !== null) {
+                $envValues[$key] = $val;
+            }
+        }
+
+        if ($this->isStrictMode($envValues)) {
+            $this->assertRequiredKeys($envValues, 'environment');
+        }
+
+        return $this->buildConfig($envValues, self::DEFAULT_SSLMODE_SECURE);
+    }
+
+    private function loadFromDotenvFile(): DatabaseConfig
+    {
+        $envFile = $this->resolveEnvFile();
+        if ($envFile === null) {
+            if ($this->isStrictMode()) {
+                throw new \RuntimeException('No readable .env file found in strict mode.');
+            }
+
+            return $this->buildConfig([], self::DEFAULT_SSLMODE_LOCAL);
+        }
+
+        try {
+            $dataEnvironment = DotenvParser::parseFile($envFile);
+        } catch (\Throwable $e) {
+            if ($this->isStrictMode()) {
+                throw new \RuntimeException('Failed to parse .env file in strict mode.', 0, $e);
+            }
+
+            return $this->buildConfig([], self::DEFAULT_SSLMODE_LOCAL);
+        }
+
+        if ($this->isStrictMode($dataEnvironment)) {
+            $this->assertRequiredKeys($dataEnvironment, '.env');
+        }
+
+        return $this->buildConfig($dataEnvironment, self::DEFAULT_SSLMODE_LOCAL);
+    }
+
+    /**
+     * @param array<string, string> $source
+     */
+    private function buildConfig(array $source, string $defaultSslMode): DatabaseConfig
+    {
+        $database = isset($source['DB_DATABASE']) && $source['DB_DATABASE'] !== ''
+            ? $source['DB_DATABASE']
+            : self::DEFAULT_DATABASE;
+        $host = isset($source['DB_HOST']) && $source['DB_HOST'] !== ''
+            ? $source['DB_HOST']
+            : self::DEFAULT_HOST;
+        $port = isset($source['DB_PORT']) && $source['DB_PORT'] !== ''
+            ? $source['DB_PORT']
+            : self::DEFAULT_PORT;
+        $username = isset($source['DB_USERNAME']) && $source['DB_USERNAME'] !== ''
+            ? $source['DB_USERNAME']
+            : self::DEFAULT_USERNAME;
+        $rawSslMode = isset($source['DB_SSLMODE']) && $source['DB_SSLMODE'] !== ''
+            ? $source['DB_SSLMODE']
+            : $defaultSslMode;
+        $rawConnectTimeout = isset($source['DB_CONNECT_TIMEOUT']) && $source['DB_CONNECT_TIMEOUT'] !== ''
+            ? $source['DB_CONNECT_TIMEOUT']
+            : self::DEFAULT_CONNECT_TIMEOUT;
+        $rawStatementTimeout = isset($source['DB_STATEMENT_TIMEOUT']) && $source['DB_STATEMENT_TIMEOUT'] !== ''
+            ? $source['DB_STATEMENT_TIMEOUT']
+            : '';
+
+        return new DatabaseConfig(
+            database: $database,
+            password: \array_key_exists('DB_PASSWORD', $source) ? $source['DB_PASSWORD'] : self::DEFAULT_PASSWORD,
+            host: $host,
+            port: $port,
+            username: $username,
+            sslMode: DatabaseConfig::normalizeSslMode($rawSslMode),
+            connectTimeout: DatabaseConfig::normalizePositiveInt($rawConnectTimeout, 'DB_CONNECT_TIMEOUT'),
+            sslRootCert: $source['DB_SSLROOTCERT'] ?? '',
+            sslCert: $source['DB_SSLCERT'] ?? '',
+            sslKey: $source['DB_SSLKEY'] ?? '',
+            statementTimeout: $rawStatementTimeout !== ''
+                ? DatabaseConfig::normalizePositiveInt($rawStatementTimeout, 'DB_STATEMENT_TIMEOUT')
+                : ''
+        );
+    }
+
+    private function getEnvValue(string $key): ?string
     {
         $value = \getenv($key);
         if (\is_string($value)) {
@@ -59,40 +217,16 @@ class Dotenv
     /**
      * @param array<string, string> $dataEnvironment
      */
-    private static function isStrictMode(array $dataEnvironment = []): bool
+    private function isStrictMode(array $dataEnvironment = []): bool
     {
-        $raw = self::getEnvValue('DB_STRICT_ENV') ?? ($dataEnvironment['DB_STRICT_ENV'] ?? '');
+        $raw = $this->getEnvValue('DB_STRICT_ENV') ?? ($dataEnvironment['DB_STRICT_ENV'] ?? '');
         return \strtolower(\trim($raw)) === 'true';
-    }
-
-    private static function validateSslMode(string $mode): string
-    {
-        $normalized = \strtolower(\trim($mode));
-        if (!\in_array($normalized, self::VALID_SSL_MODES, true)) {
-            throw new \InvalidArgumentException(
-                \sprintf('Invalid DB_SSLMODE "%s".', $mode)
-            );
-        }
-
-        return $normalized;
-    }
-
-    private static function validatePositiveInt(string $value, string $name): string
-    {
-        $trimmed = \trim($value);
-        if (\preg_match('/^[1-9][0-9]*$/', $trimmed) !== 1) {
-            throw new \InvalidArgumentException(
-                \sprintf('Invalid %s "%s". Expected a positive integer.', $name, $value)
-            );
-        }
-
-        return $trimmed;
     }
 
     /**
      * @param array<string, string> $source
      */
-    private static function assertRequiredKeys(array $source, string $context): void
+    private function assertRequiredKeys(array $source, string $context): void
     {
         $missing = [];
         foreach (['DB_HOST', 'DB_DATABASE', 'DB_USERNAME'] as $key) {
@@ -108,167 +242,17 @@ class Dotenv
         }
     }
 
-    /**
-     * @return array{
-     *     DB_DATABASE: string,
-     *     DB_PASSWORD: string,
-     *     DB_HOST: string,
-     *     DB_PORT: string,
-     *     DB_USERNAME: string,
-     *     DB_SSLMODE: string,
-     *     DB_CONNECT_TIMEOUT: string,
-     *     DB_SSLROOTCERT: string,
-     *     DB_SSLCERT: string,
-     *     DB_SSLKEY: string,
-     *     DB_STATEMENT_TIMEOUT: string
-     * }
-     */
-    private static function load(): array
+    private function resolveEnvFile(): ?string
     {
-        $defaults = [
-            'DB_DATABASE' => self::DEFAULT_DATABASE,
-            'DB_PASSWORD' => self::DEFAULT_PASSWORD,
-            'DB_HOST' => self::DEFAULT_HOST,
-            'DB_PORT' => self::DEFAULT_PORT,
-            'DB_USERNAME' => self::DEFAULT_USERNAME,
-            'DB_SSLMODE' => self::DEFAULT_SSLMODE_LOCAL,
-            'DB_CONNECT_TIMEOUT' => self::DEFAULT_CONNECT_TIMEOUT,
-            'DB_SSLROOTCERT' => '',
-            'DB_SSLCERT' => '',
-            'DB_SSLKEY' => '',
-            'DB_STATEMENT_TIMEOUT' => '',
-        ];
-
-        if (\strtolower(self::getEnvValue('DB_SECURITY_ENVIRONMENT') ?? '') === 'true') {
-            $envValues = [];
-            $keys = [
-                'DB_DATABASE',
-                'DB_PASSWORD',
-                'DB_HOST',
-                'DB_PORT',
-                'DB_USERNAME',
-                'DB_SSLMODE',
-                'DB_CONNECT_TIMEOUT',
-                'DB_SSLROOTCERT',
-                'DB_SSLCERT',
-                'DB_SSLKEY',
-                'DB_STATEMENT_TIMEOUT',
-            ];
-
-            foreach ($keys as $key) {
-                $val = self::getEnvValue($key);
-                if ($val !== null) {
-                    $envValues[$key] = $val;
-                }
-            }
-
-            if (self::isStrictMode($envValues)) {
-                self::assertRequiredKeys($envValues, 'environment');
-            }
-
-            $database = $envValues['DB_DATABASE'] ?? '';
-            $host = $envValues['DB_HOST'] ?? '';
-            $port = $envValues['DB_PORT'] ?? '';
-            $username = $envValues['DB_USERNAME'] ?? '';
-            $sslMode = $envValues['DB_SSLMODE'] ?? '';
-            $connectTimeout = $envValues['DB_CONNECT_TIMEOUT'] ?? '';
-            $statementTimeout = $envValues['DB_STATEMENT_TIMEOUT'] ?? '';
-
-            return [
-                'DB_DATABASE' => $database !== '' ? $database : self::DEFAULT_DATABASE,
-                'DB_PASSWORD' => $envValues['DB_PASSWORD'] ?? self::DEFAULT_PASSWORD,
-                'DB_HOST' => $host !== '' ? $host : self::DEFAULT_HOST,
-                'DB_PORT' => $port !== '' ? $port : self::DEFAULT_PORT,
-                'DB_USERNAME' => $username !== '' ? $username : self::DEFAULT_USERNAME,
-                'DB_SSLMODE' => self::validateSslMode(
-                    $sslMode !== '' ? $sslMode : self::DEFAULT_SSLMODE_SECURE
-                ),
-                'DB_CONNECT_TIMEOUT' => self::validatePositiveInt(
-                    $connectTimeout !== '' ? $connectTimeout : self::DEFAULT_CONNECT_TIMEOUT,
-                    'DB_CONNECT_TIMEOUT'
-                ),
-                'DB_SSLROOTCERT' => $envValues['DB_SSLROOTCERT'] ?? '',
-                'DB_SSLCERT' => $envValues['DB_SSLCERT'] ?? '',
-                'DB_SSLKEY' => $envValues['DB_SSLKEY'] ?? '',
-                'DB_STATEMENT_TIMEOUT' => $statementTimeout !== ''
-                    ? self::validatePositiveInt($statementTimeout, 'DB_STATEMENT_TIMEOUT')
-                    : '',
-            ];
-        }
-
-        $envFile = self::resolveEnvFile();
-        if ($envFile === null) {
-            if (self::isStrictMode()) {
-                throw new \RuntimeException('No readable .env file found in strict mode.');
-            }
-
-            return $defaults;
-        }
-
-        try {
-            $dataEnvironment = self::parseDotenv($envFile);
-        } catch (\Throwable $e) {
-            if (self::isStrictMode()) {
-                throw new \RuntimeException('Failed to parse .env file in strict mode.', 0, $e);
-            }
-
-            return $defaults;
-        }
-
-        if (self::isStrictMode($dataEnvironment)) {
-            self::assertRequiredKeys($dataEnvironment, '.env');
-        }
-
-        $config = $defaults;
-
-        foreach (
-            [
-                'DB_DATABASE',
-                'DB_HOST',
-                'DB_PORT',
-                'DB_USERNAME',
-                'DB_SSLMODE',
-                'DB_CONNECT_TIMEOUT',
-                'DB_SSLROOTCERT',
-                'DB_SSLCERT',
-                'DB_SSLKEY',
-                'DB_STATEMENT_TIMEOUT',
-            ] as $key
-        ) {
-            if (isset($dataEnvironment[$key]) && $dataEnvironment[$key] !== '') {
-                $config[$key] = $dataEnvironment[$key];
-            }
-        }
-
-        if (\array_key_exists('DB_PASSWORD', $dataEnvironment)) {
-            $config['DB_PASSWORD'] = $dataEnvironment['DB_PASSWORD'];
-        }
-
-        $config['DB_SSLMODE'] = self::validateSslMode($config['DB_SSLMODE']);
-        $config['DB_CONNECT_TIMEOUT'] = self::validatePositiveInt(
-            $config['DB_CONNECT_TIMEOUT'],
-            'DB_CONNECT_TIMEOUT'
-        );
-        if ($config['DB_STATEMENT_TIMEOUT'] !== '') {
-            $config['DB_STATEMENT_TIMEOUT'] = self::validatePositiveInt(
-                $config['DB_STATEMENT_TIMEOUT'],
-                'DB_STATEMENT_TIMEOUT'
-            );
-        }
-
-        return $config;
-    }
-
-    private static function resolveEnvFile(): ?string
-    {
-        if (self::$envFilePath !== null) {
-            if (!\is_file(self::$envFilePath) || !\is_readable(self::$envFilePath)) {
+        $configuredPath = $this->instanceEnvFilePath ?? self::$envFilePath;
+        if ($configuredPath !== null) {
+            if (!\is_file($configuredPath) || !\is_readable($configuredPath)) {
                 throw new \RuntimeException(
-                    \sprintf('Configured .env file is not readable: "%s".', self::$envFilePath)
+                    \sprintf('Configured .env file is not readable: "%s".', $configuredPath)
                 );
             }
 
-            return self::$envFilePath;
+            return $configuredPath;
         }
 
         foreach (['./.env', '../.env'] as $path) {
@@ -278,138 +262,5 @@ class Dotenv
         }
 
         return null;
-    }
-
-    /**
-     * @return array<string, string>
-     */
-    private static function parseDotenv(string $file): array
-    {
-        $lines = \file($file, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
-        if ($lines === false) {
-            return [];
-        }
-
-        $vars = [];
-
-        foreach ($lines as $line) {
-            $line = \trim($line);
-
-            if ($line === '' || $line[0] === '#') {
-                continue;
-            }
-
-            if (\str_starts_with($line, 'export ')) {
-                $line = \ltrim(\substr($line, 7));
-            }
-
-            if (\strpos($line, '=') === false) {
-                continue;
-            }
-
-            [$key, $value] = \explode('=', $line, 2);
-            $key = \trim($key);
-            if ($key === '') {
-                continue;
-            }
-
-            $value = \ltrim($value);
-
-            if (\preg_match("/^'([^']*)'(?:\s*(?:#.*)?)?$/", $value, $matches) === 1) {
-                $vars[$key] = $matches[1];
-                continue;
-            }
-
-            if (\preg_match('/^"((?:[^"\\\\]|\\\\.)*)"(?:\s*(?:#.*)?)?$/', $value, $matches) === 1) {
-                $vars[$key] = \strtr($matches[1], [
-                    '\\"' => '"',
-                    '\\\\' => '\\',
-                ]);
-                continue;
-            }
-
-            $withoutComment = \preg_replace('/\s+#.*$/', '', $value);
-            $vars[$key] = \rtrim($withoutComment ?? $value);
-        }
-
-        return $vars;
-    }
-
-    private static function escapeLibpqValue(#[\SensitiveParameter] string $value): string
-    {
-        if (\preg_match('/[\x00\r\n]/', $value) === 1) {
-            throw new \InvalidArgumentException('Connection string values cannot contain NUL or newline characters.');
-        }
-
-        if ($value === '' || \preg_match('/[\s\'\\\\=]/', $value) === 1) {
-            $escaped = \str_replace(['\\', "'"], ['\\\\', "\\'"], $value);
-            return "'{$escaped}'";
-        }
-
-        return $value;
-    }
-
-    /**
-     * @param array{
-     *     DB_DATABASE: string,
-     *     DB_PASSWORD: string,
-     *     DB_HOST: string,
-     *     DB_PORT: string,
-     *     DB_USERNAME: string,
-     *     DB_SSLMODE: string,
-     *     DB_CONNECT_TIMEOUT: string,
-     *     DB_SSLROOTCERT: string,
-     *     DB_SSLCERT: string,
-     *     DB_SSLKEY: string,
-     *     DB_STATEMENT_TIMEOUT: string
-     * } $config
-     */
-    private static function buildConnectionString(array $config, bool $redactPassword): string
-    {
-        $password = $redactPassword ? '***' : $config['DB_PASSWORD'];
-        $dsn = \sprintf(
-            'host=%s port=%s dbname=%s user=%s password=%s sslmode=%s connect_timeout=%s',
-            self::escapeLibpqValue($config['DB_HOST']),
-            self::escapeLibpqValue($config['DB_PORT']),
-            self::escapeLibpqValue($config['DB_DATABASE']),
-            self::escapeLibpqValue($config['DB_USERNAME']),
-            self::escapeLibpqValue($password),
-            self::escapeLibpqValue($config['DB_SSLMODE']),
-            self::escapeLibpqValue($config['DB_CONNECT_TIMEOUT'])
-        );
-
-        foreach (
-            [
-                'sslrootcert' => $config['DB_SSLROOTCERT'],
-                'sslcert' => $config['DB_SSLCERT'],
-                'sslkey' => $config['DB_SSLKEY'],
-            ] as $option => $value
-        ) {
-            if ($value !== '') {
-                $dsn .= \sprintf(' %s=%s', $option, self::escapeLibpqValue($value));
-            }
-        }
-
-        return $dsn;
-    }
-
-    public static function connectionStringPg(): string
-    {
-        return self::buildConnectionString(self::load(), false);
-    }
-
-    public static function redactedConnectionString(): string
-    {
-        return self::buildConnectionString(self::load(), true);
-    }
-
-    public static function statementTimeoutMs(): ?int
-    {
-        $config = self::load();
-        if ($config['DB_STATEMENT_TIMEOUT'] === '') {
-            return null;
-        }
-
-        return (int) $config['DB_STATEMENT_TIMEOUT'];
     }
 }

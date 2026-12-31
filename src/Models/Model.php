@@ -9,12 +9,11 @@ declare(strict_types=1);
 
 namespace PGDatabase\Models;
 
+use PGDatabase\Contracts\DatabaseClient;
 use PGDatabase\Postgres;
 
 abstract class Model
 {
-    private const DEFAULT_JSON_MAX_DEPTH = 32;
-
     protected string $TABLE_NAME = '';
     protected string $ORDER_BY_COLUMNS = 'id';
     protected bool $EDITABLE = false;
@@ -27,8 +26,19 @@ abstract class Model
     protected array $ALLOWED_COLUMNS = [];
     /** @var array<string, mixed> */
     private array $values = [];
+    private ?DatabaseClient $databaseClient = null;
 
     protected int $id = 0;
+
+    public function setDatabaseClient(DatabaseClient $databaseClient): void
+    {
+        $this->databaseClient = $databaseClient;
+    }
+
+    protected function db(): DatabaseClient
+    {
+        return $this->databaseClient ?? Postgres::client();
+    }
 
     /**
      * @param array<string, mixed> $request
@@ -120,14 +130,16 @@ abstract class Model
             return ['error' => 'No values provided'];
         }
 
+        $db = $this->db();
+
         if ($this->id > 0) {
-            $sw = Postgres::update($this->TABLE_NAME, $rowsValues, $this->buildConditions(['id' => $this->id]));
-            return $sw ? $this->find($this->id) : ['error' => Postgres::getPublicError()];
+            $sw = $db->update($this->TABLE_NAME, $rowsValues, $this->buildConditions(['id' => $this->id]));
+            return $sw ? $this->find($this->id) : ['error' => $db->getPublicError()];
         }
 
-        $idProcess = Postgres::insert($this->TABLE_NAME, $rowsValues);
+        $idProcess = $db->insert($this->TABLE_NAME, $rowsValues);
         if ($idProcess === 0) {
-            return ['error' => Postgres::getPublicError()];
+            return ['error' => $db->getPublicError()];
         }
 
         $this->id = $idProcess;
@@ -146,13 +158,15 @@ abstract class Model
             return ['error' => 'No values provided'];
         }
 
+        $db = $this->db();
+
         if ($id > 0) {
-            $sw = Postgres::update($this->TABLE_NAME, $rowsValues, $this->buildConditions([$columnName => $id]));
-            return $sw ? $this->find($id, $columnName) : ['error' => Postgres::getPublicError()];
+            $sw = $db->update($this->TABLE_NAME, $rowsValues, $this->buildConditions([$columnName => $id]));
+            return $sw ? $this->find($id, $columnName) : ['error' => $db->getPublicError()];
         }
 
-        $idProcess = Postgres::insert($this->TABLE_NAME, $rowsValues, $columnName);
-        return $idProcess !== 0 ? $this->find($idProcess, $columnName) : ['error' => Postgres::getPublicError()];
+        $idProcess = $db->insert($this->TABLE_NAME, $rowsValues, $columnName);
+        return $idProcess !== 0 ? $this->find($idProcess, $columnName) : ['error' => $db->getPublicError()];
     }
 
     /**
@@ -172,8 +186,9 @@ abstract class Model
             return ['error' => 'No values provided'];
         }
 
-        $sw = Postgres::update($this->TABLE_NAME, $filteredSet, $this->buildConditions($whereValues));
-        return $sw ? $this->find($findValueId, $findColumnName) : ['error' => Postgres::getPublicError()];
+        $db = $this->db();
+        $sw = $db->update($this->TABLE_NAME, $filteredSet, $this->buildConditions($whereValues));
+        return $sw ? $this->find($findValueId, $findColumnName) : ['error' => $db->getPublicError()];
     }
 
     /**
@@ -187,7 +202,7 @@ abstract class Model
             return false;
         }
 
-        return Postgres::update($this->TABLE_NAME, $filteredSet, $this->buildConditions($whereValues));
+        return $this->db()->update($this->TABLE_NAME, $filteredSet, $this->buildConditions($whereValues));
     }
 
     public function restore(int $id): bool
@@ -196,7 +211,7 @@ abstract class Model
             return false;
         }
 
-        return Postgres::update($this->TABLE_NAME, ['soft_delete' => false], ['id' => $id, 'soft_delete' => true]);
+        return $this->db()->update($this->TABLE_NAME, ['soft_delete' => false], ['id' => $id, 'soft_delete' => true]);
     }
 
     public function onEditable(int $id): bool
@@ -210,7 +225,7 @@ abstract class Model
             $conditions['soft_delete'] = false;
         }
 
-        return Postgres::update($this->TABLE_NAME, ['editable' => true], $conditions);
+        return $this->db()->update($this->TABLE_NAME, ['editable' => true], $conditions);
     }
 
     public function offEditable(int $id): bool
@@ -224,7 +239,7 @@ abstract class Model
             $conditions['soft_delete'] = false;
         }
 
-        return Postgres::update($this->TABLE_NAME, ['editable' => false], $conditions);
+        return $this->db()->update($this->TABLE_NAME, ['editable' => false], $conditions);
     }
 
     public function delete(int $id): bool
@@ -232,8 +247,8 @@ abstract class Model
         $conditions = $this->buildConditions(['id' => $id]);
 
         return $this->SOFT_DELETE
-            ? Postgres::update($this->TABLE_NAME, ['soft_delete' => true], $conditions)
-            : Postgres::delete($this->TABLE_NAME, $conditions);
+            ? $this->db()->update($this->TABLE_NAME, ['soft_delete' => true], $conditions)
+            : $this->db()->delete($this->TABLE_NAME, $conditions);
     }
 
     /**
@@ -242,18 +257,19 @@ abstract class Model
     public function find(mixed $value, string $column = 'id'): array
     {
         $this->assertAllowedColumn($column);
-        $quotedTable = Postgres::quoteIdentifier($this->TABLE_NAME);
-        $quotedColumn = Postgres::quoteIdentifier($column);
+        $db = $this->db();
+        $quotedTable = $db->quoteIdentifier($this->TABLE_NAME);
+        $quotedColumn = $db->quoteIdentifier($column);
         $softDeleteClause = $this->SOFT_DELETE ? ' AND "soft_delete" IS FALSE' : '';
 
         if ($value === null) {
             $query = \sprintf('SELECT * FROM %s WHERE %s IS NULL%s;', $quotedTable, $quotedColumn, $softDeleteClause);
-            $rows = Postgres::fetchAll($query);
+            $rows = $db->fetchAll($query);
             return isset($rows[0]) ? $this->stripHiddenColumns($rows[0]) : [];
         }
 
         $query = \sprintf('SELECT * FROM %s WHERE %s = $1%s;', $quotedTable, $quotedColumn, $softDeleteClause);
-        $rows = Postgres::fetchAllParams($query, [$value]);
+        $rows = $db->fetchAllParams($query, [$value]);
         return isset($rows[0]) ? $this->stripHiddenColumns($rows[0]) : [];
     }
 
@@ -263,17 +279,18 @@ abstract class Model
     public function findAndDeleted(mixed $value, string $column = 'id'): array
     {
         $this->assertAllowedColumn($column);
-        $quotedTable = Postgres::quoteIdentifier($this->TABLE_NAME);
-        $quotedColumn = Postgres::quoteIdentifier($column);
+        $db = $this->db();
+        $quotedTable = $db->quoteIdentifier($this->TABLE_NAME);
+        $quotedColumn = $db->quoteIdentifier($column);
 
         if ($value === null) {
             $query = \sprintf('SELECT * FROM %s WHERE %s IS NULL;', $quotedTable, $quotedColumn);
-            $rows = Postgres::fetchAll($query);
+            $rows = $db->fetchAll($query);
             return isset($rows[0]) ? $this->stripHiddenColumns($rows[0]) : [];
         }
 
         $query = \sprintf('SELECT * FROM %s WHERE %s = $1;', $quotedTable, $quotedColumn);
-        $rows = Postgres::fetchAllParams($query, [$value]);
+        $rows = $db->fetchAllParams($query, [$value]);
         return isset($rows[0]) ? $this->stripHiddenColumns($rows[0]) : [];
     }
 
@@ -282,14 +299,15 @@ abstract class Model
      */
     public function findAll(): array
     {
-        $quotedTable = Postgres::quoteIdentifier($this->TABLE_NAME);
+        $db = $this->db();
+        $quotedTable = $db->quoteIdentifier($this->TABLE_NAME);
         $orderBy = $this->buildOrderByClause($this->ORDER_BY_COLUMNS);
 
         $query = $this->SOFT_DELETE
             ? \sprintf('SELECT * FROM %s WHERE "soft_delete" IS FALSE ORDER BY %s;', $quotedTable, $orderBy)
             : \sprintf('SELECT * FROM %s ORDER BY %s;', $quotedTable, $orderBy);
 
-        $rows = Postgres::fetchAll($query);
+        $rows = $db->fetchAll($query);
         return $this->HIDDEN_COLUMNS === []
             ? $rows
             : \array_map(fn (array $row): array => $this->stripHiddenColumns($row), $rows);
@@ -300,10 +318,11 @@ abstract class Model
      */
     public function findAllAndDeleted(): array
     {
-        $quotedTable = Postgres::quoteIdentifier($this->TABLE_NAME);
+        $db = $this->db();
+        $quotedTable = $db->quoteIdentifier($this->TABLE_NAME);
         $orderBy = $this->buildOrderByClause($this->ORDER_BY_COLUMNS);
         $query = \sprintf('SELECT * FROM %s ORDER BY %s;', $quotedTable, $orderBy);
-        $rows = Postgres::fetchAll($query);
+        $rows = $db->fetchAll($query);
         return $this->HIDDEN_COLUMNS === []
             ? $rows
             : \array_map(fn (array $row): array => $this->stripHiddenColumns($row), $rows);
@@ -314,6 +333,7 @@ abstract class Model
         $parts = \explode(',', $orderBy);
         $clauses = [];
         $pattern = '/^\s*([a-zA-Z_][a-zA-Z0-9_.]*)(?:\s+(ASC|DESC))?(?:\s+NULLS\s+(FIRST|LAST))?\s*$/i';
+        $db = $this->db();
 
         foreach ($parts as $part) {
             if (\preg_match($pattern, $part, $matches) !== 1) {
@@ -321,7 +341,7 @@ abstract class Model
             }
 
             $this->assertAllowedColumn($matches[1]);
-            $clause = Postgres::quoteIdentifier($matches[1]);
+            $clause = $db->quoteIdentifier($matches[1]);
             if (isset($matches[2]) && $matches[2] !== '') {
                 $clause .= ' ' . \strtoupper($matches[2]);
             }
@@ -348,218 +368,6 @@ abstract class Model
      */
     public static function extractDataValues(array $attributes, array $request): array
     {
-        $newValues = [];
-
-        foreach ($attributes as $key => $options) {
-            $dataType = $options['datatype'] ?? DataType::STRING;
-            $defaultValue = $options['default'] ?? null;
-            $nullable = (bool) ($options['nullable'] ?? false);
-            $maxLength = isset($options['max_length']) ? (int) $options['max_length'] : null;
-            $maxDepth = \max(1, \min((int) ($options['max_depth'] ?? self::DEFAULT_JSON_MAX_DEPTH), 512));
-
-            $rawValue = $request[$key] ?? $defaultValue;
-
-            if ($rawValue === null && $nullable) {
-                $newValues[$key] = null;
-                continue;
-            }
-
-            $newValues[$key] = match ($dataType) {
-                DataType::INT => \is_numeric($rawValue)
-                    ? (int) $rawValue
-                    : (\is_numeric($defaultValue) ? (int) $defaultValue : 0),
-                DataType::FLOAT => \is_numeric($rawValue)
-                    ? (float) $rawValue
-                    : (\is_numeric($defaultValue) ? (float) $defaultValue : 0.0),
-                DataType::BOOL => ($rawValue === '' && $defaultValue !== null)
-                    ? (bool) $defaultValue
-                    : (\filter_var($rawValue, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) ?? (bool) $defaultValue),
-                DataType::STRING => self::applyMaxLength(
-                    self::stripNulBytes(\trim(\is_string($rawValue) ? $rawValue : self::toScalarString($defaultValue))),
-                    $maxLength
-                ),
-                DataType::STRING_UPPER => self::applyMaxLength(
-                    self::stripNulBytes(
-                        \strtoupper(\trim(\is_string($rawValue) ? $rawValue : self::toScalarString($defaultValue)))
-                    ),
-                    $maxLength
-                ),
-                DataType::UTF8 => self::applyMaxLength(self::toUtf8String($rawValue, $defaultValue), $maxLength),
-                DataType::UTF8_UPPER => self::applyMaxLength(
-                    \mb_strtoupper(self::toUtf8String($rawValue, $defaultValue), 'UTF-8'),
-                    $maxLength
-                ),
-                DataType::DATE => self::extractDate($rawValue, $defaultValue, 'Y-m-d', $nullable),
-                DataType::DATETIME => self::extractDate($rawValue, $defaultValue, 'Y-m-d H:i:s', $nullable),
-                DataType::ARRAY => self::extractArray($rawValue, $defaultValue, $maxDepth),
-                DataType::JSON => self::extractJson($rawValue, $defaultValue, $maxDepth),
-                DataType::OBJECT => self::extractObject($rawValue, $defaultValue, $maxDepth),
-                default => self::applyMaxLength(self::stripNulBytes(self::toScalarString($rawValue)), $maxLength),
-            };
-        }
-
-        return $newValues;
-    }
-
-    private static function stripNulBytes(string $value): string
-    {
-        return \str_replace("\0", '', $value);
-    }
-
-    private static function applyMaxLength(string $value, ?int $maxLength): string
-    {
-        if ($maxLength === null || $maxLength <= 0) {
-            return $value;
-        }
-
-        return \mb_substr($value, 0, $maxLength, 'UTF-8');
-    }
-
-    private static function toScalarString(mixed $value): string
-    {
-        return (\is_scalar($value) || $value instanceof \Stringable) ? (string) $value : '';
-    }
-
-    private static function toUtf8String(mixed $value, mixed $defaultValue): string
-    {
-        $source = \is_string($value) ? $value : self::toScalarString($defaultValue);
-        $trimmed = \trim(self::stripNulBytes($source));
-        $encoding = \mb_detect_encoding($trimmed, ['UTF-8', 'ISO-8859-1', 'Windows-1252'], true);
-
-        $converted = \mb_convert_encoding($trimmed, 'UTF-8', $encoding !== false ? $encoding : 'UTF-8');
-        return $converted !== false ? $converted : $trimmed;
-    }
-
-    private static function parseStrictDate(string $value, string $targetFormat): ?string
-    {
-        $formats = $targetFormat === 'Y-m-d'
-            ? ['!Y-m-d']
-            : ['!Y-m-d H:i:s', '!Y-m-d\TH:i:s', '!Y-m-d\TH:i:sP', '!Y-m-d\TH:i:s.uP'];
-
-        foreach ($formats as $format) {
-            $dt = \DateTimeImmutable::createFromFormat($format, $value);
-            if ($dt === false) {
-                continue;
-            }
-
-            $errors = \DateTimeImmutable::getLastErrors();
-            if ($errors === false || ($errors['warning_count'] === 0 && $errors['error_count'] === 0)) {
-                return $dt->format($targetFormat);
-            }
-        }
-
-        return null;
-    }
-
-    private static function extractDate(
-        mixed $rawValue,
-        mixed $defaultValue,
-        string $format,
-        bool $nullable
-    ): ?string {
-        if ($rawValue instanceof \DateTimeInterface) {
-            return $rawValue->format($format);
-        }
-
-        if (\is_string($rawValue) && \trim($rawValue) !== '') {
-            $parsed = self::parseStrictDate(\trim($rawValue), $format);
-            if ($parsed !== null) {
-                return $parsed;
-            }
-        }
-
-        if ($defaultValue instanceof \DateTimeInterface) {
-            return $defaultValue->format($format);
-        }
-
-        if (\is_string($defaultValue) && \trim($defaultValue) !== '') {
-            $parsedDefault = self::parseStrictDate(\trim($defaultValue), $format);
-            if ($parsedDefault !== null) {
-                return $parsedDefault;
-            }
-        }
-
-        return $nullable ? null : '';
-    }
-
-    /**
-     * @param int<1, 512> $maxDepth
-     * @return array<int|string, mixed>
-     */
-    private static function extractArray(mixed $rawValue, mixed $defaultValue, int $maxDepth): array
-    {
-        if (\is_array($rawValue)) {
-            return $rawValue;
-        }
-
-        if (\is_string($rawValue) && \trim($rawValue) !== '') {
-            $decoded = \json_decode($rawValue, true, $maxDepth);
-            if (\json_last_error() === JSON_ERROR_NONE && \is_array($decoded)) {
-                return $decoded;
-            }
-        }
-
-        return \is_array($defaultValue) ? $defaultValue : [];
-    }
-
-    /**
-     * @param int<1, 512> $maxDepth
-     */
-    private static function extractJson(mixed $rawValue, mixed $defaultValue, int $maxDepth): string
-    {
-        if (\is_array($rawValue) || \is_object($rawValue)) {
-            try {
-                return \json_encode($rawValue, JSON_THROW_ON_ERROR, $maxDepth);
-            } catch (\JsonException) {
-                // Fall back to default value.
-            }
-        } elseif (\is_string($rawValue) && \json_validate($rawValue, $maxDepth)) {
-            return \trim($rawValue);
-        }
-
-        if (\is_array($defaultValue) || \is_object($defaultValue)) {
-            try {
-                return \json_encode($defaultValue, JSON_THROW_ON_ERROR, $maxDepth);
-            } catch (\JsonException) {
-                return '{}';
-            }
-        }
-
-        if (\is_string($defaultValue) && \json_validate($defaultValue, $maxDepth)) {
-            return \trim($defaultValue);
-        }
-
-        return '{}';
-    }
-
-    /**
-     * @param int<1, 512> $maxDepth
-     */
-    private static function extractObject(mixed $rawValue, mixed $defaultValue, int $maxDepth): object
-    {
-        if (\is_object($rawValue)) {
-            return $rawValue;
-        }
-
-        if (\is_array($rawValue)) {
-            return (object) $rawValue;
-        }
-
-        if (\is_string($rawValue) && \trim($rawValue) !== '') {
-            $decoded = \json_decode($rawValue, false, $maxDepth);
-            if (\json_last_error() === JSON_ERROR_NONE && \is_object($decoded)) {
-                return $decoded;
-            }
-        }
-
-        if (\is_object($defaultValue)) {
-            return $defaultValue;
-        }
-
-        if (\is_array($defaultValue)) {
-            return (object) $defaultValue;
-        }
-
-        return new \stdClass();
+        return ValueExtractor::extract($attributes, $request);
     }
 }
