@@ -10,6 +10,10 @@ declare(strict_types=1);
 namespace PGDatabase\Models;
 
 use PGDatabase\Contracts\DatabaseClient;
+use PGDatabase\Logging\DefaultDataRedactor;
+use PGDatabase\Logging\FileLogWriter;
+use PGDatabase\Logging\TransactionContextRegistry;
+use PGDatabase\Logging\TransactionLoggerService;
 use PGDatabase\Postgres;
 
 abstract class Model
@@ -27,6 +31,7 @@ abstract class Model
     /** @var array<string, mixed> */
     private array $values = [];
     private ?DatabaseClient $databaseClient = null;
+    private ?TransactionLoggerService $transactionLogger = null;
 
     protected int $id = 0;
 
@@ -38,6 +43,62 @@ abstract class Model
     protected function db(): DatabaseClient
     {
         return $this->databaseClient ?? Postgres::client();
+    }
+
+    private function logger(): TransactionLoggerService
+    {
+        if (!$this->transactionLogger instanceof TransactionLoggerService) {
+            $redactor = new DefaultDataRedactor();
+            $this->transactionLogger = new TransactionLoggerService(
+                new FileLogWriter($redactor),
+                $redactor,
+                new TransactionContextRegistry()
+            );
+        }
+
+        return $this->transactionLogger;
+    }
+
+    /**
+     * @template T
+     * @param array<mixed> $params
+     * @param callable(): T $operation
+     * @param callable(T): array{success: bool, affected_rows: int} $outcomeResolver
+     * @return T
+     */
+    private function executeLogged(
+        string $process,
+        string $sql,
+        array $params,
+        callable $operation,
+        callable $outcomeResolver
+    ): mixed {
+        $logger = $this->logger();
+        $context = $logger->start($process, ['table' => $this->TABLE_NAME]);
+        $txId = $context->getTransactionId();
+        $start = \hrtime(true);
+
+        try {
+            $result = $operation();
+        } catch (\Throwable $e) {
+            $logger->fail($e, $txId, rolledBack: false);
+            throw $e;
+        }
+
+        $durationMs = (\hrtime(true) - $start) / 1_000_000;
+        $outcome = $outcomeResolver($result);
+
+        $logger->recordQuery(
+            sql: $sql,
+            params: $params,
+            durationMs: $durationMs,
+            affectedRows: $outcome['affected_rows'],
+            success: $outcome['success'],
+            transactionId: $txId
+        );
+        $logger->commit($txId);
+
+        return $result;
     }
 
     /**
@@ -133,17 +194,39 @@ abstract class Model
         $db = $this->db();
 
         if ($this->id > 0) {
-            $sw = $db->update($this->TABLE_NAME, $rowsValues, $this->buildConditions(['id' => $this->id]));
-            return $sw ? $this->find($this->id) : ['error' => $db->getPublicError()];
+            $conditions = $this->buildConditions(['id' => $this->id]);
+            $sw = $this->executeLogged(
+                process: 'model.save.update',
+                sql: \sprintf('UPDATE %s SET (...) WHERE (...);', $this->TABLE_NAME),
+                params: ['set' => $rowsValues, 'where' => $conditions],
+                operation: fn (): bool => $db->update($this->TABLE_NAME, $rowsValues, $conditions),
+                outcomeResolver: static fn (bool $ok): array => [
+                    'success' => $ok,
+                    'affected_rows' => $ok ? 1 : 0,
+                ]
+            );
+
+            return $sw
+                ? $this->fetchSingle($this->id, 'id', includeDeleted: false)
+                : ['error' => $db->getPublicError()];
         }
 
-        $idProcess = $db->insert($this->TABLE_NAME, $rowsValues);
+        $idProcess = $this->executeLogged(
+            process: 'model.save.insert',
+            sql: \sprintf('INSERT INTO %s (...) VALUES (...) RETURNING id;', $this->TABLE_NAME),
+            params: $rowsValues,
+            operation: fn (): int => $db->insert($this->TABLE_NAME, $rowsValues),
+            outcomeResolver: static fn (int $insertedId): array => [
+                'success' => $insertedId > 0,
+                'affected_rows' => $insertedId > 0 ? 1 : 0,
+            ]
+        );
         if ($idProcess === 0) {
             return ['error' => $db->getPublicError()];
         }
 
         $this->id = $idProcess;
-        return $this->find($idProcess);
+        return $this->fetchSingle($idProcess, 'id', includeDeleted: false);
     }
 
     /**
@@ -161,12 +244,37 @@ abstract class Model
         $db = $this->db();
 
         if ($id > 0) {
-            $sw = $db->update($this->TABLE_NAME, $rowsValues, $this->buildConditions([$columnName => $id]));
-            return $sw ? $this->find($id, $columnName) : ['error' => $db->getPublicError()];
+            $conditions = $this->buildConditions([$columnName => $id]);
+            $sw = $this->executeLogged(
+                process: 'model.saveById.update',
+                sql: \sprintf('UPDATE %s SET (...) WHERE (...);', $this->TABLE_NAME),
+                params: ['set' => $rowsValues, 'where' => $conditions],
+                operation: fn (): bool => $db->update($this->TABLE_NAME, $rowsValues, $conditions),
+                outcomeResolver: static fn (bool $ok): array => [
+                    'success' => $ok,
+                    'affected_rows' => $ok ? 1 : 0,
+                ]
+            );
+
+            return $sw
+                ? $this->fetchSingle($id, $columnName, includeDeleted: false)
+                : ['error' => $db->getPublicError()];
         }
 
-        $idProcess = $db->insert($this->TABLE_NAME, $rowsValues, $columnName);
-        return $idProcess !== 0 ? $this->find($idProcess, $columnName) : ['error' => $db->getPublicError()];
+        $idProcess = $this->executeLogged(
+            process: 'model.saveById.insert',
+            sql: \sprintf('INSERT INTO %s (...) VALUES (...) RETURNING %s;', $this->TABLE_NAME, $columnName),
+            params: $rowsValues,
+            operation: fn (): int => $db->insert($this->TABLE_NAME, $rowsValues, $columnName),
+            outcomeResolver: static fn (int $insertedId): array => [
+                'success' => $insertedId !== 0,
+                'affected_rows' => $insertedId !== 0 ? 1 : 0,
+            ]
+        );
+
+        return $idProcess !== 0
+            ? $this->fetchSingle($idProcess, $columnName, includeDeleted: false)
+            : ['error' => $db->getPublicError()];
     }
 
     /**
@@ -187,8 +295,21 @@ abstract class Model
         }
 
         $db = $this->db();
-        $sw = $db->update($this->TABLE_NAME, $filteredSet, $this->buildConditions($whereValues));
-        return $sw ? $this->find($findValueId, $findColumnName) : ['error' => $db->getPublicError()];
+        $conditions = $this->buildConditions($whereValues);
+        $sw = $this->executeLogged(
+            process: 'model.updateAndFind',
+            sql: \sprintf('UPDATE %s SET (...) WHERE (...);', $this->TABLE_NAME),
+            params: ['set' => $filteredSet, 'where' => $conditions],
+            operation: fn (): bool => $db->update($this->TABLE_NAME, $filteredSet, $conditions),
+            outcomeResolver: static fn (bool $ok): array => [
+                'success' => $ok,
+                'affected_rows' => $ok ? 1 : 0,
+            ]
+        );
+
+        return $sw
+            ? $this->fetchSingle($findValueId, $findColumnName, includeDeleted: false)
+            : ['error' => $db->getPublicError()];
     }
 
     /**
@@ -202,7 +323,19 @@ abstract class Model
             return false;
         }
 
-        return $this->db()->update($this->TABLE_NAME, $filteredSet, $this->buildConditions($whereValues));
+        $db = $this->db();
+        $conditions = $this->buildConditions($whereValues);
+
+        return $this->executeLogged(
+            process: 'model.update',
+            sql: \sprintf('UPDATE %s SET (...) WHERE (...);', $this->TABLE_NAME),
+            params: ['set' => $filteredSet, 'where' => $conditions],
+            operation: fn (): bool => $db->update($this->TABLE_NAME, $filteredSet, $conditions),
+            outcomeResolver: static fn (bool $ok): array => [
+                'success' => $ok,
+                'affected_rows' => $ok ? 1 : 0,
+            ]
+        );
     }
 
     public function restore(int $id): bool
@@ -211,7 +344,20 @@ abstract class Model
             return false;
         }
 
-        return $this->db()->update($this->TABLE_NAME, ['soft_delete' => false], ['id' => $id, 'soft_delete' => true]);
+        $db = $this->db();
+        $set = ['soft_delete' => false];
+        $where = ['id' => $id, 'soft_delete' => true];
+
+        return $this->executeLogged(
+            process: 'model.restore',
+            sql: \sprintf('UPDATE %s SET "soft_delete" = false WHERE (...);', $this->TABLE_NAME),
+            params: ['set' => $set, 'where' => $where],
+            operation: fn (): bool => $db->update($this->TABLE_NAME, $set, $where),
+            outcomeResolver: static fn (bool $ok): array => [
+                'success' => $ok,
+                'affected_rows' => $ok ? 1 : 0,
+            ]
+        );
     }
 
     public function onEditable(int $id): bool
@@ -225,7 +371,19 @@ abstract class Model
             $conditions['soft_delete'] = false;
         }
 
-        return $this->db()->update($this->TABLE_NAME, ['editable' => true], $conditions);
+        $db = $this->db();
+        $set = ['editable' => true];
+
+        return $this->executeLogged(
+            process: 'model.onEditable',
+            sql: \sprintf('UPDATE %s SET "editable" = true WHERE (...);', $this->TABLE_NAME),
+            params: ['set' => $set, 'where' => $conditions],
+            operation: fn (): bool => $db->update($this->TABLE_NAME, $set, $conditions),
+            outcomeResolver: static fn (bool $ok): array => [
+                'success' => $ok,
+                'affected_rows' => $ok ? 1 : 0,
+            ]
+        );
     }
 
     public function offEditable(int $id): bool
@@ -239,16 +397,51 @@ abstract class Model
             $conditions['soft_delete'] = false;
         }
 
-        return $this->db()->update($this->TABLE_NAME, ['editable' => false], $conditions);
+        $db = $this->db();
+        $set = ['editable' => false];
+
+        return $this->executeLogged(
+            process: 'model.offEditable',
+            sql: \sprintf('UPDATE %s SET "editable" = false WHERE (...);', $this->TABLE_NAME),
+            params: ['set' => $set, 'where' => $conditions],
+            operation: fn (): bool => $db->update($this->TABLE_NAME, $set, $conditions),
+            outcomeResolver: static fn (bool $ok): array => [
+                'success' => $ok,
+                'affected_rows' => $ok ? 1 : 0,
+            ]
+        );
     }
 
     public function delete(int $id): bool
     {
         $conditions = $this->buildConditions(['id' => $id]);
+        $db = $this->db();
 
-        return $this->SOFT_DELETE
-            ? $this->db()->update($this->TABLE_NAME, ['soft_delete' => true], $conditions)
-            : $this->db()->delete($this->TABLE_NAME, $conditions);
+        if ($this->SOFT_DELETE) {
+            $set = ['soft_delete' => true];
+
+            return $this->executeLogged(
+                process: 'model.delete',
+                sql: \sprintf('UPDATE %s SET "soft_delete" = true WHERE (...);', $this->TABLE_NAME),
+                params: ['set' => $set, 'where' => $conditions],
+                operation: fn (): bool => $db->update($this->TABLE_NAME, $set, $conditions),
+                outcomeResolver: static fn (bool $ok): array => [
+                    'success' => $ok,
+                    'affected_rows' => $ok ? 1 : 0,
+                ]
+            );
+        }
+
+        return $this->executeLogged(
+            process: 'model.delete',
+            sql: \sprintf('DELETE FROM %s WHERE (...);', $this->TABLE_NAME),
+            params: $conditions,
+            operation: fn (): bool => $db->delete($this->TABLE_NAME, $conditions),
+            outcomeResolver: static fn (bool $ok): array => [
+                'success' => $ok,
+                'affected_rows' => $ok ? 1 : 0,
+            ]
+        );
     }
 
     /**
@@ -264,12 +457,32 @@ abstract class Model
 
         if ($value === null) {
             $query = \sprintf('SELECT * FROM %s WHERE %s IS NULL%s;', $quotedTable, $quotedColumn, $softDeleteClause);
-            $rows = $db->fetchAll($query);
+            $rows = $this->executeLogged(
+                process: 'model.find',
+                sql: $query,
+                params: [],
+                operation: static fn (): array => $db->fetchAll($query),
+                outcomeResolver: static fn (array $result): array => [
+                    'success' => true,
+                    'affected_rows' => \count($result),
+                ]
+            );
+
             return isset($rows[0]) ? $this->stripHiddenColumns($rows[0]) : [];
         }
 
         $query = \sprintf('SELECT * FROM %s WHERE %s = $1%s;', $quotedTable, $quotedColumn, $softDeleteClause);
-        $rows = $db->fetchAllParams($query, [$value]);
+        $rows = $this->executeLogged(
+            process: 'model.find',
+            sql: $query,
+            params: [$column => $value],
+            operation: static fn (): array => $db->fetchAllParams($query, [$value]),
+            outcomeResolver: static fn (array $result): array => [
+                'success' => true,
+                'affected_rows' => \count($result),
+            ]
+        );
+
         return isset($rows[0]) ? $this->stripHiddenColumns($rows[0]) : [];
     }
 
@@ -285,12 +498,32 @@ abstract class Model
 
         if ($value === null) {
             $query = \sprintf('SELECT * FROM %s WHERE %s IS NULL;', $quotedTable, $quotedColumn);
-            $rows = $db->fetchAll($query);
+            $rows = $this->executeLogged(
+                process: 'model.findAndDeleted',
+                sql: $query,
+                params: [],
+                operation: static fn (): array => $db->fetchAll($query),
+                outcomeResolver: static fn (array $result): array => [
+                    'success' => true,
+                    'affected_rows' => \count($result),
+                ]
+            );
+
             return isset($rows[0]) ? $this->stripHiddenColumns($rows[0]) : [];
         }
 
         $query = \sprintf('SELECT * FROM %s WHERE %s = $1;', $quotedTable, $quotedColumn);
-        $rows = $db->fetchAllParams($query, [$value]);
+        $rows = $this->executeLogged(
+            process: 'model.findAndDeleted',
+            sql: $query,
+            params: [$column => $value],
+            operation: static fn (): array => $db->fetchAllParams($query, [$value]),
+            outcomeResolver: static fn (array $result): array => [
+                'success' => true,
+                'affected_rows' => \count($result),
+            ]
+        );
+
         return isset($rows[0]) ? $this->stripHiddenColumns($rows[0]) : [];
     }
 
@@ -307,7 +540,17 @@ abstract class Model
             ? \sprintf('SELECT * FROM %s WHERE "soft_delete" IS FALSE ORDER BY %s;', $quotedTable, $orderBy)
             : \sprintf('SELECT * FROM %s ORDER BY %s;', $quotedTable, $orderBy);
 
-        $rows = $db->fetchAll($query);
+        $rows = $this->executeLogged(
+            process: 'model.findAll',
+            sql: $query,
+            params: [],
+            operation: static fn (): array => $db->fetchAll($query),
+            outcomeResolver: static fn (array $result): array => [
+                'success' => true,
+                'affected_rows' => \count($result),
+            ]
+        );
+
         return $this->HIDDEN_COLUMNS === []
             ? $rows
             : \array_map(fn (array $row): array => $this->stripHiddenColumns($row), $rows);
@@ -322,10 +565,46 @@ abstract class Model
         $quotedTable = $db->quoteIdentifier($this->TABLE_NAME);
         $orderBy = $this->buildOrderByClause($this->ORDER_BY_COLUMNS);
         $query = \sprintf('SELECT * FROM %s ORDER BY %s;', $quotedTable, $orderBy);
-        $rows = $db->fetchAll($query);
+
+        $rows = $this->executeLogged(
+            process: 'model.findAllAndDeleted',
+            sql: $query,
+            params: [],
+            operation: static fn (): array => $db->fetchAll($query),
+            outcomeResolver: static fn (array $result): array => [
+                'success' => true,
+                'affected_rows' => \count($result),
+            ]
+        );
+
         return $this->HIDDEN_COLUMNS === []
             ? $rows
             : \array_map(fn (array $row): array => $this->stripHiddenColumns($row), $rows);
+    }
+
+    /**
+     * Internal single-row fetch used after save()/saveById()/updateAndFind()
+     * so each public write operation logs a single transaction entry.
+     *
+     * @return array<int|string, mixed>
+     */
+    private function fetchSingle(mixed $value, string $column, bool $includeDeleted): array
+    {
+        $this->assertAllowedColumn($column);
+        $db = $this->db();
+        $quotedTable = $db->quoteIdentifier($this->TABLE_NAME);
+        $quotedColumn = $db->quoteIdentifier($column);
+        $softDeleteClause = (!$includeDeleted && $this->SOFT_DELETE) ? ' AND "soft_delete" IS FALSE' : '';
+
+        if ($value === null) {
+            $query = \sprintf('SELECT * FROM %s WHERE %s IS NULL%s;', $quotedTable, $quotedColumn, $softDeleteClause);
+            $rows = $db->fetchAll($query);
+            return isset($rows[0]) ? $this->stripHiddenColumns($rows[0]) : [];
+        }
+
+        $query = \sprintf('SELECT * FROM %s WHERE %s = $1%s;', $quotedTable, $quotedColumn, $softDeleteClause);
+        $rows = $db->fetchAllParams($query, [$value]);
+        return isset($rows[0]) ? $this->stripHiddenColumns($rows[0]) : [];
     }
 
     private function buildOrderByClause(string $orderBy): string

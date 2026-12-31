@@ -74,6 +74,7 @@ class ModelTest extends TestCase
         \putenv('DB_SECURITY_ENVIRONMENT=true');
         \putenv('DB_HOST=127.0.0.1');
         \putenv('DB_PORT=5432');
+        \putenv('LOG_TRANSACTIONS_ENABLED=false');
     }
 
     protected function tearDown(): void
@@ -82,6 +83,7 @@ class ModelTest extends TestCase
         \putenv('DB_SECURITY_ENVIRONMENT');
         \putenv('DB_HOST');
         \putenv('DB_PORT');
+        \putenv('LOG_TRANSACTIONS_ENABLED');
     }
 
     // --- extractDataValues ---

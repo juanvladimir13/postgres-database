@@ -41,7 +41,7 @@ PGDatabase\
 ├── PostgresClient                 # Implementa DatabaseClient (inyección por constructor)
 ├── Postgres                       # Fachada estática que delega en PostgresClient
 ├── Models\
-│   ├── Model                      # Clase base Active Record (acepta DatabaseClient opcional)
+│   ├── Model                      # Clase base Active Record (DatabaseClient opcional + logger privado encapsulado)
 │   ├── ValueExtractor             # Coerción/validación usada por Model::extractDataValues()
 │   └── DataType                   # Constantes de tipos para extractDataValues()
 └── Logging\
@@ -274,6 +274,14 @@ Opciones soportadas por atributo en `extractDataValues()`: `datatype`, `default`
 > [!NOTE]
 > `Model::save()` actualiza `$this->id` tras un `INSERT` exitoso; la siguiente llamada a `save()` ejecutará `UPDATE` sobre ese registro.
 
+### Logging automático encapsulado en `Model`
+
+Cada operación CRUD y consulta SQL en `Model` (`save`, `saveById`, `updateAndFind`, `update`, `restore`, `onEditable`, `offEditable`, `delete`, `find`, `findAndDeleted`, `findAll`, `findAllAndDeleted`) se registra automáticamente en NDJSON mediante una instancia **estrictamente privada** de `TransactionLoggerService` (con sus propios `FileLogWriter`, `DefaultDataRedactor` y `TransactionContextRegistry`).
+
+- **Sin acceso externo ni desde subclases:** `$transactionLogger`, `logger()`, `executeLogged()` y `fetchSingle()` son `private`; no existen getters ni setters.
+- **Control por entorno:** usa `LOG_DIR`, `LOG_RETENTION_DAYS` y `LOG_TRANSACTIONS_ENABLED` (por ejemplo, `LOG_TRANSACTIONS_ENABLED=false` para desactivarlo en pruebas unitarias).
+- **Nota sobre `Postgres` / `PostgresClient`:** siguen desacoplados de `PGDatabase\Logging`; el logging automático reside únicamente encapsulado dentro de `Model`.
+
 ---
 
 ## 7. Logging estructurado de transacciones (NDJSON / OWASP A09)
@@ -388,7 +396,7 @@ $ctx = $service->start('orders.create', ['password' => 'secret']);
 $service->commit($ctx->getTransactionId());
 ```
 
-De forma similar, puedes implementar `DatabaseClient` en tests e inyectarlo mediante `$model->setDatabaseClient($fakeDb)`.
+De forma similar, puedes implementar `DatabaseClient` en tests e inyectarlo mediante `$model->setDatabaseClient($fakeDb)` (en pruebas de modelos, configura `LOG_TRANSACTIONS_ENABLED=false` o apunta `LOG_DIR` a un directorio temporal).
 
 ---
 

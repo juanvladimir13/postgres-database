@@ -12,6 +12,72 @@ use PHPUnit\Framework\TestCase;
 
 final class ModelDependencyInjectionTest extends TestCase
 {
+    private string $logDir = '';
+
+    protected function setUp(): void
+    {
+        $this->logDir = \sys_get_temp_dir() . '/pg_model_di_test_' . \uniqid('', true);
+        \putenv('LOG_DIR=' . $this->logDir);
+        \putenv('LOG_TRANSACTIONS_ENABLED=true');
+    }
+
+    protected function tearDown(): void
+    {
+        \putenv('LOG_DIR');
+        \putenv('LOG_TRANSACTIONS_ENABLED');
+        $this->removeDirectory($this->logDir);
+    }
+
+    private function removeDirectory(string $path): void
+    {
+        if (\is_file($path)) {
+            \unlink($path);
+            return;
+        }
+
+        if (!\is_dir($path)) {
+            return;
+        }
+
+        $items = \scandir($path);
+        if ($items !== false) {
+            foreach ($items as $item) {
+                if ($item === '.' || $item === '..') {
+                    continue;
+                }
+                $this->removeDirectory($path . DIRECTORY_SEPARATOR . $item);
+            }
+        }
+
+        \rmdir($path);
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private function readLoggedEntries(): array
+    {
+        $files = \glob($this->logDir . '/*.log');
+        if ($files === false || $files === []) {
+            return [];
+        }
+
+        $lines = \file($files[0], FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+        if ($lines === false) {
+            return [];
+        }
+
+        $entries = [];
+        foreach ($lines as $line) {
+            $decoded = \json_decode($line, true);
+            if (\is_array($decoded)) {
+                $entries[] = $decoded;
+            }
+        }
+
+        return $entries;
+    }
+
     private function createModel(DatabaseClient $db): Model
     {
         $model = new class extends Model {
@@ -261,5 +327,52 @@ final class ModelDependencyInjectionTest extends TestCase
         $model->setValues(['customer_email' => 'a@b.com', 'total' => 10.0]);
 
         $this->assertSame(['error' => 'Custom safe error'], $model->save());
+    }
+
+    public function testCrudAndQueryOperationsWriteRedactedNdjsonLogs(): void
+    {
+        $state = [
+            'insert_id' => 3,
+            'rows' => [['id' => 3, 'customer_email' => 'a@b.com', 'total' => 25.0]],
+            'calls' => [],
+        ];
+        $model = $this->createModel($this->createFakeDb($state));
+        $model->setValues([
+            'customer_email' => 'a@b.com',
+            'total' => 25.0,
+            'api_token' => 'sk_live_secret_value',
+        ]);
+
+        $model->save();
+        $model->find(3);
+        $model->delete(3);
+        $model->restore(3);
+
+        $entries = $this->readLoggedEntries();
+        $queryEntries = \array_values(\array_filter(
+            $entries,
+            static fn (array $entry): bool => ($entry['event'] ?? '') === 'transaction.query'
+        ));
+
+        $this->assertCount(4, $queryEntries);
+        $this->assertSame('model.save.insert', $queryEntries[0]['process']);
+        $this->assertSame('[REDACTED]', $queryEntries[0]['operation']['params']['api_token']);
+        $this->assertSame('model.find', $queryEntries[1]['process']);
+        $this->assertSame('model.delete', $queryEntries[2]['process']);
+        $this->assertSame('model.restore', $queryEntries[3]['process']);
+    }
+
+    public function testLoggerIsStrictlyPrivateAndInaccessibleExternally(): void
+    {
+        $reflection = new \ReflectionClass(Model::class);
+
+        $this->assertTrue($reflection->getProperty('transactionLogger')->isPrivate());
+        $this->assertTrue($reflection->getMethod('logger')->isPrivate());
+        $this->assertTrue($reflection->getMethod('executeLogged')->isPrivate());
+        $this->assertTrue($reflection->getMethod('fetchSingle')->isPrivate());
+
+        foreach ($reflection->getMethods(\ReflectionMethod::IS_PUBLIC | \ReflectionMethod::IS_PROTECTED) as $method) {
+            $this->assertStringNotContainsStringIgnoringCase('logger', $method->getName());
+        }
     }
 }

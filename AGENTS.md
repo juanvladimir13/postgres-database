@@ -61,5 +61,6 @@ PGDatabase\
 - `Model::buildConditions()` (`private`) auto-appends `soft_delete => false` (when `SOFT_DELETE`) and `editable => true` (when `EDITABLE`) to `save()`, `saveById()`, `update()`, `updateAndFind()`, and `delete()`.
 - `ValueExtractor::extract()` (exposed via `Model::extractDataValues()`) strictly validates `DATE`/`DATETIME`, strips NUL bytes, supports `'nullable'`, `'max_length'`, and `'max_depth'` (default 32), and catches `\JsonException`.
 - `PGDatabase\Logging` is intentionally decoupled from `Postgres`: no PostgreSQL persistence and no automatic transaction hooks in `Postgres.php` or `PostgresClient.php`.
+- `Model` encapsulates a strictly `private` `TransactionLoggerService` (using its own `FileLogWriter`, `DefaultDataRedactor`, and `TransactionContextRegistry`) to automatically log CRUD/SQL operations with no external or subclass access. In `ModelTest` set `LOG_TRANSACTIONS_ENABLED=false`; in `ModelDependencyInjectionTest` point `LOG_DIR` to a temp directory.
 - `TransactionLogger::getEffectiveRetentionDays()` is `public` so `TransactionLoggerTest` can invoke it via reflection while keeping PHPStan `method.unused` clean.
 - Always call `TransactionLogger::reset()` in `setUp()`/`tearDown()` of logging tests and write logs to a temp directory.
