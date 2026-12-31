@@ -72,7 +72,12 @@ class TransactionContext
      */
     public static function start(string $processName, array $origin = [], array $metadata = []): self
     {
-        $context = new self($processName, $origin, $metadata, self::$processEmail);
+        $email = self::$stack === [] ? self::$processEmail : self::$stack[0]->email;
+        if (self::$stack === []) {
+            self::$processEmail = null;
+        }
+
+        $context = new self($processName, $origin, $metadata, $email);
         self::$stack[] = $context;
         self::$byId[$context->transactionId] = $context;
 

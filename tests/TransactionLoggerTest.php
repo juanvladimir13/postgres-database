@@ -147,4 +147,29 @@ class TransactionLoggerTest extends TestCase
         $this->assertCount(2, $fallbacks);
         $this->assertStringContainsString('orders.fail_safe', $fallbacks[0]);
     }
+
+    public function testConfigureRetentionDaysTakesPrecedenceOverEnv(): void
+    {
+        \putenv('LOG_RETENTION_DAYS=5');
+        TransactionLogger::configure(retentionDays: 0);
+
+        try {
+            $method = new \ReflectionMethod(TransactionLogger::class, 'getEffectiveRetentionDays');
+            $this->assertSame(0, $method->invoke(null));
+        } finally {
+            \putenv('LOG_RETENTION_DAYS');
+        }
+    }
+
+    public function testConfigureRejectsInvalidFileMode(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        TransactionLogger::configure(fileMode: 640);
+    }
+
+    public function testConfigureRejectsInvalidDirMode(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        TransactionLogger::configure(dirMode: -1);
+    }
 }

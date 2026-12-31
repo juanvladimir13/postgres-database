@@ -68,5 +68,11 @@ class TransactionContextTest extends TestCase
         $outer->setEmail('outer@example.com');
         $this->assertSame('outer@example.com', $outer->getEmail());
         $this->assertSame('pre@example.com', $inner->getEmail());
+
+        TransactionContext::close($inner, TransactionStatus::COMMITTED);
+        TransactionContext::close($outer, TransactionStatus::COMMITTED);
+
+        $second = TransactionContext::start('second.tx');
+        $this->assertNull($second->getEmail());
     }
 }

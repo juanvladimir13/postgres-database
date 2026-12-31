@@ -20,7 +20,7 @@ class TransactionLogger
 
     private static ?string $logDir = null;
     private static string $filePrefix = self::DEFAULT_FILE_PREFIX;
-    private static int $retentionDays = self::DEFAULT_RETENTION_DAYS;
+    private static ?int $retentionDays = null;
     private static int $fileMode = self::DEFAULT_FILE_MODE;
     private static int $dirMode = self::DEFAULT_DIR_MODE;
     private static int $maxTraceFrames = self::DEFAULT_MAX_TRACE_FRAMES;
@@ -54,10 +54,20 @@ class TransactionLogger
         }
 
         if ($fileMode !== null) {
+            if ($fileMode < 0 || $fileMode > 0777) {
+                throw new \InvalidArgumentException(
+                    \sprintf('Invalid fileMode %d. Expected an octal permission between 0000 and 0777.', $fileMode)
+                );
+            }
             self::$fileMode = $fileMode;
         }
 
         if ($dirMode !== null) {
+            if ($dirMode < 0 || $dirMode > 0777) {
+                throw new \InvalidArgumentException(
+                    \sprintf('Invalid dirMode %d. Expected an octal permission between 0000 and 0777.', $dirMode)
+                );
+            }
             self::$dirMode = $dirMode;
         }
 
@@ -101,7 +111,7 @@ class TransactionLogger
     {
         self::$logDir = null;
         self::$filePrefix = self::DEFAULT_FILE_PREFIX;
-        self::$retentionDays = self::DEFAULT_RETENTION_DAYS;
+        self::$retentionDays = null;
         self::$fileMode = self::DEFAULT_FILE_MODE;
         self::$dirMode = self::DEFAULT_DIR_MODE;
         self::$maxTraceFrames = self::DEFAULT_MAX_TRACE_FRAMES;
@@ -135,12 +145,16 @@ class TransactionLogger
 
     private static function getEffectiveRetentionDays(): int
     {
+        if (self::$retentionDays !== null) {
+            return self::$retentionDays;
+        }
+
         $envDays = \getenv('LOG_RETENTION_DAYS');
         if (\is_string($envDays) && \preg_match('/^[0-9]+$/', \trim($envDays)) === 1) {
             return (int) \trim($envDays);
         }
 
-        return self::$retentionDays;
+        return self::DEFAULT_RETENTION_DAYS;
     }
 
     public static function getLogFilePath(?\DateTimeInterface $date = null): string
