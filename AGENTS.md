@@ -21,6 +21,12 @@ composer audit         # Check dependency advisories
 PGDatabase\
 ├── Dotenv       — static `connectionStringPg()` / `redactedConnectionString()` / `statementTimeoutMs()`; TLS (`DB_SSLMODE`, certs), timeouts, `DB_STRICT_ENV`, and `libpq` escaping
 ├── Postgres     — singleton, static methods; extended protocol (`pg_query_params`), identifier quoting, bool normalization, affected-row checks, transactions, PSR-3 logger, and safe public errors
+├── Logging\
+│   ├── LogLevel / TransactionStatus — backed enums for log levels and transaction lifecycle states
+│   ├── SensitiveDataRedactor        — OWASP A09 redaction (keys, Luhn cards, JWT/Bearer, PEM, DSN), anti-log-injection, controlled traces
+│   ├── TransactionContext           — UUID v4, lifecycle state, active stack, pre-transaction email, metrics
+│   ├── TransactionLogger            — fail-safe NDJSON writer (`logs/transactions-YYYY-MM-DD.log`, `0640`/`0750`, daily rotation, `error_log()` fallback)
+│   └── helpers.php                  — global functions (`log_bind_email()`, `log_tx_*()`) via `autoload.files`
 └── Models\
     ├── Model    — abstract; `$id = 0` default, updates `$this->id` after insert, respects `SOFT_DELETE`/`EDITABLE`, `$GUARDED_COLUMNS`, `$HIDDEN_COLUMNS`, `$ALLOWED_COLUMNS`
     └── DataType — constants for `Model::extractDataValues()` (int, float, bool, string, utf-8, date, datetime, array, json, object)
@@ -35,3 +41,5 @@ PGDatabase\
 - `Postgres::getPublicError()` returns `'Database operation failed'` unless `Postgres::setDebugErrors(true)` is enabled. `Model::save()`, `saveById()`, and `updateAndFind()` use `getPublicError()`.
 - `Model::buildConditions()` (`private`) auto-appends `soft_delete => false` (when `SOFT_DELETE`) and `editable => true` (when `EDITABLE`) to `save()`, `saveById()`, `update()`, `updateAndFind()`, and `delete()`.
 - `Model::extractDataValues()` strictly validates `DATE`/`DATETIME`, strips NUL bytes, supports `'nullable'`, `'max_length'`, and `'max_depth'` (default 32), and catches `\JsonException`.
+- `PGDatabase\Logging` is intentionally decoupled from `Postgres`: no PostgreSQL persistence and no automatic transaction hooks in `Postgres.php`.
+- Always call `TransactionLogger::reset()` in `setUp()`/`tearDown()` of logging tests and write logs to a temp directory.
