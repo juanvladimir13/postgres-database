@@ -5,30 +5,49 @@ A lightweight native PHP 8.4+ package for interacting with PostgreSQL databases.
 ## Features
 
 - **Environment Configuration**: `Dotenv` loads database credentials from environment variables (`DB_SECURITY_ENVIRONMENT=true`) or `.env` files (`./.env`, then `../.env`, or an explicit path via `Dotenv::setEnvFile()`), with `libpq` escaping, `DB_SSLMODE` allowlist validation (`require` default in env mode, `prefer` locally), `DB_CONNECT_TIMEOUT`, `DB_STATEMENT_TIMEOUT`, optional TLS certificates (`DB_SSLROOTCERT`, `DB_SSLCERT`, `DB_SSLKEY`), `DB_STRICT_ENV=true` fail-closed mode, and `Dotenv::redactedConnectionString()`.
-- **PostgreSQL Connection Wrapper**: `Postgres` singleton using extended protocol (`pg_query_params()` for all queries including `fetchAll()` to prevent stacked queries), identifier quoting with control-char and 63-byte checks, boolean normalization, real affected-row checks, transactions (`beginTransaction()`, `commit()`, `rollback()`, `transaction()`), optional PSR-3 logging, and safe public errors (`getPublicError()` / `setDebugErrors()`).
-- **Active Record Base Model**: Abstract `Model` class supporting soft deletes, `EDITABLE` state protection (including `delete()`), mass-assignment protection (`$GUARDED_COLUMNS`), hidden output columns (`$HIDDEN_COLUMNS`), column allowlists (`$ALLOWED_COLUMNS`), and strict `ORDER BY` validation.
-- **Data Type Casting**: `DataType` constants and `Model::extractDataValues()` supporting `int`, `float`, `bool`, `string`, `utf-8`, strict `date`/`datetime`, `array`, `json`, `object`, `nullable`, `max_length`, `max_depth`, and NUL-byte stripping.
-- **Structured Transaction Logging (OWASP A09)**: Decoupled `PGDatabase\Logging` module writing NDJSON logs (`logs/transactions-YYYY-MM-DD.log`) with daily rotation, `0640`/`0750` permissions, sensitive-data redaction, anti-log-injection sanitization, controlled stack traces (no `args`), fail-safe `error_log()` fallback, and global helpers (`log_bind_email()`, `log_tx_*()`). No database persistence and no automatic hooks inside `Postgres`.
+- **PostgreSQL Connection Wrapper**: `PostgresClient` (implementing `DatabaseClient`, constructor-injected `ConnectionConfigProvider`) and the `Postgres` static facade using extended protocol (`pg_query_params()` for all queries including `fetchAll()` to prevent stacked queries), identifier quoting with control-char and 63-byte checks, boolean normalization, real affected-row checks, transactions (`beginTransaction()`, `commit()`, `rollback()`, `transaction()`), optional PSR-3 logging, and safe public errors (`getPublicError()` / `setDebugErrors()`).
+- **Active Record Base Model**: Abstract `Model` class supporting optional `setDatabaseClient(DatabaseClient)`, soft deletes, `EDITABLE` state protection (including `delete()`), mass-assignment protection (`$GUARDED_COLUMNS`), hidden output columns (`$HIDDEN_COLUMNS`), column allowlists (`$ALLOWED_COLUMNS`), and strict `ORDER BY` validation.
+- **Data Type Casting**: `DataType` constants and `ValueExtractor::extract()` (exposed via `Model::extractDataValues()`) supporting `int`, `float`, `bool`, `string`, `utf-8`, strict `date`/`datetime`, `array`, `json`, `object`, `nullable`, `max_length`, `max_depth`, and NUL-byte stripping.
+- **Structured Transaction Logging (OWASP A09)**: Decoupled `PGDatabase\Logging` module with injectable services (`DefaultDataRedactor`, `FileLogWriter`, `TransactionContextRegistry`, `TransactionLoggerService`) and static facades (`SensitiveDataRedactor`, `TransactionContext`, `TransactionLogger`) writing NDJSON logs (`logs/transactions-YYYY-MM-DD.log`) with daily rotation, `0640`/`0750` permissions, sensitive-data redaction, anti-log-injection sanitization, controlled stack traces (no `args`), fail-safe `error_log()` fallback, and global helpers (`log_bind_email()`, `log_tx_*()`). No database persistence and no automatic hooks inside `Postgres` or `PostgresClient`.
+
+> For the complete Spanish usage guide, see [USAGE.md](USAGE.md).
 
 ## Architecture
 
 ```
 src/
-├── Dotenv.php              # Environment variable loader, TLS/timeouts & safe libpq DSN builder
-├── Postgres.php            # Singleton wrapper over native PHP pg_* functions
+├── Contracts/
+│   ├── ConnectionConfigProvider.php # DB config loading, DSN, redacted DSN & statement timeout
+│   ├── DatabaseClient.php           # DB operations, identifier quoting, transactions & public errors
+│   ├── DataRedactor.php             # Sensitive-key matching, sanitization, redaction & throwable format
+│   └── LogWriter.php                # Structured log entry writer contract
+├── Config/
+│   ├── DatabaseConfig.php           # Readonly DTO with SSL mode and positive-int validation
+│   ├── DotenvParser.php             # .env file parser
+│   └── LibpqDsnBuilder.php          # libpq escaping and DSN formatting (plain/redacted)
+├── Sql/
+│   └── PostgresIdentifier.php       # Pure PHP identifier quoting, bool normalization & WHERE builder
+├── Dotenv.php                       # Implements ConnectionConfigProvider + static facade
+├── PostgresClient.php               # Implements DatabaseClient (constructor DI)
+├── Postgres.php                     # Static facade delegating to singleton PostgresClient
 ├── Logging/
-│   ├── LogLevel.php              # Enum: INFO, WARNING, ERROR, CRITICAL
-│   ├── TransactionStatus.php     # Enum: STARTED, IN_PROGRESS, COMMITTED, ROLLED_BACK, FAILED
-│   ├── SensitiveDataRedactor.php # OWASP A09 redaction, anti-log-injection & safe stack traces
-│   ├── TransactionContext.php    # UUID v4, lifecycle state, pre/post email & metrics
-│   ├── TransactionLogger.php     # Fail-safe NDJSON logger, daily rotation & 0640 permissions
-│   └── helpers.php               # Global helpers: log_bind_email(), log_tx_*() (autoload.files)
-├── Models/
-│   ├── Model.php           # Abstract Active Record base class
-│   └── DataType.php        # Data type constants for casting
-├── Views/                  # Reserved for future view renderers
+│   ├── LogLevel.php                 # Backed enum: INFO, WARNING, ERROR, CRITICAL
+│   ├── TransactionStatus.php        # Backed enum: STARTED, IN_PROGRESS, COMMITTED, ROLLED_BACK, FAILED
+│   ├── DefaultDataRedactor.php      # Implements DataRedactor (OWASP A09)
+│   ├── SensitiveDataRedactor.php    # Static facade delegating to DefaultDataRedactor
+│   ├── TransactionContext.php       # UUID v4 transaction entity + static facade over default registry
+│   ├── TransactionContextRegistry.php # Active stack, byId map & pre-transaction email
+│   ├── FileLogWriter.php            # Implements LogWriter (NDJSON, rotation, 0640/0750, fallback)
+│   ├── TransactionLoggerService.php # Constructor-injected transaction logging orchestrator
+│   ├── TransactionLogger.php        # Static facade delegating to FileLogWriter + TransactionLoggerService
+│   └── helpers.php                  # Global helpers: log_bind_email(), log_tx_*() (autoload.files)
+└── Models/
+    ├── Model.php                    # Abstract Active Record base class (optional setDatabaseClient())
+    ├── ValueExtractor.php           # Pure coercion/validation behind Model::extractDataValues()
+    └── DataType.php                 # Class constants for casting
 examples/
-└── transaction_logging_example.php
+├── complete_usage_example.php       # End-to-end runnable example (real DB or offline fake)
+└── transaction_logging_example.php  # Focused NDJSON logging example
 ```
 
 ## Quick Start
@@ -59,6 +78,36 @@ Postgres::delete('users', ['id' => 1]);
 $result = Postgres::transaction(static function (): int {
     return Postgres::insert('users', ['name' => 'Alice']);
 });
+```
+
+## Dependency Injection (SOLID)
+
+For modular applications and offline unit tests, assemble the injectable services directly:
+
+```php
+use PGDatabase\Dotenv;
+use PGDatabase\Logging\DefaultDataRedactor;
+use PGDatabase\Logging\FileLogWriter;
+use PGDatabase\Logging\TransactionContextRegistry;
+use PGDatabase\Logging\TransactionLoggerService;
+use PGDatabase\PostgresClient;
+
+$config = new Dotenv(__DIR__ . '/.env');
+$db = new PostgresClient($config, logger: $psrLogger, debugErrors: false);
+
+$user = new User();
+$user->setDatabaseClient($db);
+
+$redactor = new DefaultDataRedactor(['merchant_secret']);
+$writer = new FileLogWriter($redactor);
+$writer->configure(logDir: __DIR__ . '/logs', retentionDays: 14);
+$txLogger = new TransactionLoggerService($writer, $redactor, new TransactionContextRegistry());
+```
+
+Run the full end-to-end example (works with PostgreSQL or offline using an in-memory `DatabaseClient`):
+
+```bash
+php examples/complete_usage_example.php
 ```
 
 ## Working with Models
@@ -139,7 +188,7 @@ Example NDJSON output lines:
 
 - Keep `.env` out of Git (`.gitignore` already excludes it). Use `DB_SECURITY_ENVIRONMENT=true` and `DB_STRICT_ENV=true` in production.
 - Configure a least-privilege PostgreSQL role instead of the `postgres` superuser.
-- Errors returned by `Model::save()`, `saveById()`, and `updateAndFind()` return `'Database operation failed'` by default. Attach a PSR-3 logger via `Postgres::setLogger($logger)` for diagnostics; enable `Postgres::setDebugErrors(true)` only in local development.
+- Errors returned by `Model::save()`, `saveById()`, and `updateAndFind()` use `DatabaseClient::getPublicError()`, returning `'Database operation failed'` by default. Attach a PSR-3 logger via `Postgres::setLogger($logger)` or `new PostgresClient($config, $logger)` for diagnostics; enable `debugErrors: true` / `Postgres::setDebugErrors(true)` only in local development.
 
 ## Available Commands
 
