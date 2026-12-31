@@ -103,7 +103,7 @@ $safeDsn = Dotenv::redactedConnectionString(); // Seguro para logs (password='**
 $timeoutMs = Dotenv::statementTimeoutMs();     // ?int en milisegundos
 ```
 
-Valores permitidos para `DB_SSLMODE`: `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`.
+Valores permitidos para `DB_SSLMODE`: `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`. `DB_PORT` se valida en el rango `1..65535`. Las instancias `new Dotenv()` están aisladas del path global configurado con `Dotenv::setEnvFile()`.
 
 ---
 
@@ -173,7 +173,7 @@ $user = Postgres::fetchAllParams(
     ['ana@empresa.com', true]
 );
 
-// Inserción (retorna ID generado o 0 si falló)
+// Inserción (retorna ID entero generado, 0 si falló, o lanza \UnexpectedValueException si la PK no es entera)
 $id = Postgres::insert('users', ['name' => 'Ana', 'active' => true]);
 
 // Actualización (retorna true solo si pg_affected_rows() > 0)
@@ -279,6 +279,7 @@ Opciones soportadas por atributo en `extractDataValues()`: `datatype`, `default`
 Cada operación CRUD y consulta SQL en `Model` (`save`, `saveById`, `updateAndFind`, `update`, `restore`, `onEditable`, `offEditable`, `delete`, `find`, `findAndDeleted`, `findAll`, `findAllAndDeleted`) se registra automáticamente en NDJSON mediante una instancia **estrictamente privada** de `TransactionLoggerService` (con sus propios `FileLogWriter`, `DefaultDataRedactor` y `TransactionContextRegistry`).
 
 - **Sin acceso externo ni desde subclases:** `$transactionLogger`, `logger()`, `executeLogged()` y `fetchSingle()` son `private`; no existen getters ni setters.
+- **Registro fiel del resultado:** si una escritura o `SELECT` falla, se registra `success: false` y la transacción se cierra con `ROLLED_BACK`. Además, `save()`, `saveById()` y `updateAndFind()` incluyen el `SELECT` de retorno dentro de la misma transacción y devuelven `'Record not found or not editable'` cuando se afectan 0 filas sin error de BD.
 - **Control por entorno:** usa `LOG_DIR`, `LOG_RETENTION_DAYS` y `LOG_TRANSACTIONS_ENABLED` (por ejemplo, `LOG_TRANSACTIONS_ENABLED=false` para desactivarlo en pruebas unitarias).
 - **Nota sobre `Postgres` / `PostgresClient`:** siguen desacoplados de `PGDatabase\Logging`; el logging automático reside únicamente encapsulado dentro de `Model`.
 
@@ -331,7 +332,10 @@ $logger->commit($ctx->getTransactionId());
 - Tarjetas de crédito válidas según algoritmo **Luhn** (`[REDACTED_CARD]`).
 - Tokens `Bearer` y **JWT** (`[REDACTED_TOKEN]`).
 - Llaves privadas **PEM** (`[REDACTED_KEY]`).
-- Credenciales en DSN y URLs (`user:[REDACTED]@host`).
+- Credenciales en DSN y URLs (`user:[REDACTED]@host`, incluso si la contraseña contiene `@`).
+- Detección de tipo SQL (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `DDL`) ignorando comentarios iniciales (`--` y `/* ... */`).
+- Validación anti-path-traversal (`..` y bytes `\0`) tanto en `LOG_DIR` como en `FileLogWriter::configure()`.
+- Herencia de email desde el contexto padre activo en transacciones anidadas.
 - Caracteres de control/saltos de línea para prevenir **log injection**.
 
 ---

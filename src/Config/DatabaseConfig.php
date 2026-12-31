@@ -36,10 +36,19 @@ final readonly class DatabaseConfig
         public string $statementTimeout = ''
     ) {
         self::assertSslMode($this->sslMode);
+        self::assertPort($this->port);
         self::assertPositiveInt($this->connectTimeout, 'DB_CONNECT_TIMEOUT');
         if ($this->statementTimeout !== '') {
             self::assertPositiveInt($this->statementTimeout, 'DB_STATEMENT_TIMEOUT');
         }
+    }
+
+    public static function normalizePort(string $port): string
+    {
+        $trimmed = \trim($port);
+        self::assertPort($trimmed, $port);
+
+        return $trimmed;
     }
 
     public static function normalizeSslMode(string $mode): string
@@ -56,6 +65,15 @@ final readonly class DatabaseConfig
         self::assertPositiveInt($trimmed, $name, $value);
 
         return $trimmed;
+    }
+
+    private static function assertPort(string $trimmed, ?string $raw = null): void
+    {
+        if (\preg_match('/^[1-9][0-9]*$/', $trimmed) !== 1 || (int) $trimmed > 65535) {
+            throw new \InvalidArgumentException(
+                \sprintf('Invalid DB_PORT "%s". Expected an integer between 1 and 65535.', $raw ?? $trimmed)
+            );
+        }
     }
 
     private static function assertSslMode(string $normalized, ?string $raw = null): void

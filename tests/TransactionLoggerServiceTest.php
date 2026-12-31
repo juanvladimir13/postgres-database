@@ -132,4 +132,29 @@ final class TransactionLoggerServiceTest extends TestCase
         $this->assertSame('transaction.not_found', $this->entries[0]['event']);
         $this->assertSame('transaction.not_found', $this->entries[1]['event']);
     }
+
+    public function testDetectQueryTypeIgnoresLeadingSqlComments(): void
+    {
+        $this->service->recordQuery("-- fetch active users\n/* hint */ SELECT * FROM users;");
+        $this->assertSame('SELECT', $this->entries[0]['operation']['type']);
+    }
+
+    public function testRedactorMasksUrlPasswordsContainingAtSign(): void
+    {
+        $redactor = new DefaultDataRedactor();
+        $output = $redactor->redactString('postgres://app_user:p@ss@word@db.internal:5432/mydb');
+        $this->assertSame('postgres://app_user:[REDACTED]@db.internal:5432/mydb', $output);
+    }
+
+    public function testNestedContextInheritsActiveParentEmail(): void
+    {
+        $registry = new TransactionContextRegistry();
+        $root = $registry->start('root');
+        $mid = $registry->start('mid');
+        $mid->setEmail('mid@empresa.com');
+        $leaf = $registry->start('leaf');
+
+        $this->assertNull($root->getEmail());
+        $this->assertSame('mid@empresa.com', $leaf->getEmail());
+    }
 }

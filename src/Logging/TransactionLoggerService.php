@@ -348,6 +348,22 @@ final class TransactionLoggerService
     private function detectQueryType(string $sql): string
     {
         $trimmed = \ltrim($sql);
+        while ($trimmed !== '') {
+            if (\str_starts_with($trimmed, '--')) {
+                $newlinePos = \strpos($trimmed, "\n");
+                $trimmed = $newlinePos === false ? '' : \ltrim(\substr($trimmed, $newlinePos + 1));
+                continue;
+            }
+
+            if (\str_starts_with($trimmed, '/*')) {
+                $endCommentPos = \strpos($trimmed, '*/', 2);
+                $trimmed = $endCommentPos === false ? '' : \ltrim(\substr($trimmed, $endCommentPos + 2));
+                continue;
+            }
+
+            break;
+        }
+
         if (\preg_match('/^([a-zA-Z]+)/', $trimmed, $matches) !== 1) {
             return 'OTHER';
         }

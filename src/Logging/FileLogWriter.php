@@ -43,7 +43,14 @@ final class FileLogWriter implements LogWriter
         ?bool $enabled = null
     ): void {
         if ($logDir !== null) {
-            $this->logDir = \rtrim($logDir, "/\\");
+            $trimmedDir = \trim($logDir);
+            if ($trimmedDir === '' || !$this->isValidLogDir($trimmedDir)) {
+                throw new \InvalidArgumentException(
+                    \sprintf('Invalid log directory "%s". Path traversal and NUL bytes are not allowed.', $logDir)
+                );
+            }
+            $this->logDir = \rtrim($trimmedDir, "/\\");
+            $this->lastCleanupDate = null;
         }
 
         if ($retentionDays !== null) {
@@ -55,6 +62,7 @@ final class FileLogWriter implements LogWriter
             $this->filePrefix = ($cleanPrefix !== null && $cleanPrefix !== '')
                 ? $cleanPrefix
                 : self::DEFAULT_FILE_PREFIX;
+            $this->lastCleanupDate = null;
         }
 
         if ($fileMode !== null) {
@@ -116,16 +124,18 @@ final class FileLogWriter implements LogWriter
         $envDir = \getenv('LOG_DIR');
         if (\is_string($envDir)) {
             $trimmed = \trim($envDir);
-            if (
-                $trimmed !== ''
-                && !\str_contains($trimmed, "\0")
-                && \preg_match('#(?:^|[\\\\/])\.\.(?:[\\\\/]|$)#', $trimmed) !== 1
-            ) {
+            if ($trimmed !== '' && $this->isValidLogDir($trimmed)) {
                 return \rtrim($trimmed, "/\\");
             }
         }
 
         return \dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . 'logs';
+    }
+
+    private function isValidLogDir(string $dir): bool
+    {
+        return !\str_contains($dir, "\0")
+            && \preg_match('#(?:^|[\\\\/])\.\.(?:[\\\\/]|$)#', $dir) !== 1;
     }
 
     public function getLogFilePath(?\DateTimeInterface $date = null): string

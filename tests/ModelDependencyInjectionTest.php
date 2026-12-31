@@ -246,7 +246,7 @@ final class ModelDependencyInjectionTest extends TestCase
             #[\Override]
             public function getError(): string
             {
-                return 'raw error';
+                return (string) ($this->state['error'] ?? '');
             }
 
             #[\Override]
@@ -354,12 +354,47 @@ final class ModelDependencyInjectionTest extends TestCase
             static fn (array $entry): bool => ($entry['event'] ?? '') === 'transaction.query'
         ));
 
-        $this->assertCount(4, $queryEntries);
+        $this->assertCount(5, $queryEntries);
         $this->assertSame('model.save.insert', $queryEntries[0]['process']);
+        $this->assertSame('INSERT', $queryEntries[0]['operation']['type']);
         $this->assertSame('[REDACTED]', $queryEntries[0]['operation']['params']['api_token']);
-        $this->assertSame('model.find', $queryEntries[1]['process']);
-        $this->assertSame('model.delete', $queryEntries[2]['process']);
-        $this->assertSame('model.restore', $queryEntries[3]['process']);
+        $this->assertSame('model.save.insert', $queryEntries[1]['process']);
+        $this->assertSame('SELECT', $queryEntries[1]['operation']['type']);
+        $this->assertSame('model.find', $queryEntries[2]['process']);
+        $this->assertSame('model.delete', $queryEntries[3]['process']);
+        $this->assertSame('model.restore', $queryEntries[4]['process']);
+    }
+
+    public function testFailedWriteLogsRollbackAndZeroAffectedRowsReturnsAccurateError(): void
+    {
+        $state = ['update_result' => false, 'error' => '', 'calls' => []];
+        $model = $this->createModel($this->createFakeDb($state));
+        $model->setRequest(['id' => 99, 'customer_email' => 'a@b.com', 'total' => 10.0]);
+
+        $result = $model->save();
+        $this->assertSame(['error' => 'Record not found or not editable'], $result);
+
+        $entries = $this->readLoggedEntries();
+        $last = $entries[\count($entries) - 1];
+        $this->assertSame('transaction.rolled_back', $last['event']);
+        $this->assertSame('ROLLED_BACK', $last['status']);
+    }
+
+    public function testFailedSelectLogsSuccessFalse(): void
+    {
+        $state = ['rows' => [], 'error' => 'connection reset', 'calls' => []];
+        $model = $this->createModel($this->createFakeDb($state));
+
+        $this->assertSame([], $model->find(1));
+
+        $entries = $this->readLoggedEntries();
+        $queryEntries = \array_values(\array_filter(
+            $entries,
+            static fn (array $entry): bool => ($entry['event'] ?? '') === 'transaction.query'
+        ));
+        $this->assertFalse($queryEntries[0]['operation']['success']);
+        $last = $entries[\count($entries) - 1];
+        $this->assertSame('transaction.rolled_back', $last['event']);
     }
 
     public function testLoggerIsStrictlyPrivateAndInaccessibleExternally(): void

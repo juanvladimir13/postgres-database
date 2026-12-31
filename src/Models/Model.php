@@ -96,7 +96,12 @@ abstract class Model
             success: $outcome['success'],
             transactionId: $txId
         );
-        $logger->commit($txId);
+
+        if ($outcome['success']) {
+            $logger->commit($txId);
+        } else {
+            $logger->rollback('Operation failed or affected 0 rows', $txId);
+        }
 
         return $result;
     }
@@ -184,6 +189,28 @@ abstract class Model
     /**
      * @return array<int|string, mixed>
      */
+    private function updateFailureError(DatabaseClient $db): array
+    {
+        return [
+            'error' => $db->getError() === '' ? 'Record not found or not editable' : $db->getPublicError(),
+        ];
+    }
+
+    /**
+     * @param array<int, array<int|string, mixed>> $result
+     * @return array{success: bool, affected_rows: int}
+     */
+    private function resolveSelectOutcome(DatabaseClient $db, array $result): array
+    {
+        return [
+            'success' => $result !== [] || ($db->isConnected() && $db->getError() === ''),
+            'affected_rows' => \count($result),
+        ];
+    }
+
+    /**
+     * @return array<int|string, mixed>
+     */
     public function save(): array
     {
         $rowsValues = $this->filterGuardedColumns($this->getValues() ?: $this->getData());
@@ -195,38 +222,67 @@ abstract class Model
 
         if ($this->id > 0) {
             $conditions = $this->buildConditions(['id' => $this->id]);
-            $sw = $this->executeLogged(
-                process: 'model.save.update',
+            $logger = $this->logger();
+            $context = $logger->start('model.save.update', ['table' => $this->TABLE_NAME]);
+            $txId = $context->getTransactionId();
+            $start = \hrtime(true);
+
+            try {
+                $sw = $db->update($this->TABLE_NAME, $rowsValues, $conditions);
+            } catch (\Throwable $e) {
+                $logger->fail($e, $txId, rolledBack: false);
+                throw $e;
+            }
+
+            $logger->recordQuery(
                 sql: \sprintf('UPDATE %s SET (...) WHERE (...);', $this->TABLE_NAME),
                 params: ['set' => $rowsValues, 'where' => $conditions],
-                operation: fn (): bool => $db->update($this->TABLE_NAME, $rowsValues, $conditions),
-                outcomeResolver: static fn (bool $ok): array => [
-                    'success' => $ok,
-                    'affected_rows' => $ok ? 1 : 0,
-                ]
+                durationMs: (\hrtime(true) - $start) / 1_000_000,
+                affectedRows: $sw ? 1 : 0,
+                success: $sw,
+                transactionId: $txId
             );
 
-            return $sw
-                ? $this->fetchSingle($this->id, 'id', includeDeleted: false)
-                : ['error' => $db->getPublicError()];
+            if (!$sw) {
+                $logger->rollback('Operation failed or affected 0 rows', $txId);
+                return $this->updateFailureError($db);
+            }
+
+            $row = $this->fetchSingle($this->id, 'id', includeDeleted: false, transactionId: $txId);
+            $logger->commit($txId);
+            return $row;
         }
 
-        $idProcess = $this->executeLogged(
-            process: 'model.save.insert',
+        $logger = $this->logger();
+        $context = $logger->start('model.save.insert', ['table' => $this->TABLE_NAME]);
+        $txId = $context->getTransactionId();
+        $start = \hrtime(true);
+
+        try {
+            $idProcess = $db->insert($this->TABLE_NAME, $rowsValues);
+        } catch (\Throwable $e) {
+            $logger->fail($e, $txId, rolledBack: false);
+            throw $e;
+        }
+
+        $logger->recordQuery(
             sql: \sprintf('INSERT INTO %s (...) VALUES (...) RETURNING id;', $this->TABLE_NAME),
             params: $rowsValues,
-            operation: fn (): int => $db->insert($this->TABLE_NAME, $rowsValues),
-            outcomeResolver: static fn (int $insertedId): array => [
-                'success' => $insertedId > 0,
-                'affected_rows' => $insertedId > 0 ? 1 : 0,
-            ]
+            durationMs: (\hrtime(true) - $start) / 1_000_000,
+            affectedRows: $idProcess > 0 ? 1 : 0,
+            success: $idProcess > 0,
+            transactionId: $txId
         );
+
         if ($idProcess === 0) {
+            $logger->rollback('Insert failed', $txId);
             return ['error' => $db->getPublicError()];
         }
 
         $this->id = $idProcess;
-        return $this->fetchSingle($idProcess, 'id', includeDeleted: false);
+        $row = $this->fetchSingle($idProcess, 'id', includeDeleted: false, transactionId: $txId);
+        $logger->commit($txId);
+        return $row;
     }
 
     /**
@@ -245,36 +301,66 @@ abstract class Model
 
         if ($id > 0) {
             $conditions = $this->buildConditions([$columnName => $id]);
-            $sw = $this->executeLogged(
-                process: 'model.saveById.update',
+            $logger = $this->logger();
+            $context = $logger->start('model.saveById.update', ['table' => $this->TABLE_NAME]);
+            $txId = $context->getTransactionId();
+            $start = \hrtime(true);
+
+            try {
+                $sw = $db->update($this->TABLE_NAME, $rowsValues, $conditions);
+            } catch (\Throwable $e) {
+                $logger->fail($e, $txId, rolledBack: false);
+                throw $e;
+            }
+
+            $logger->recordQuery(
                 sql: \sprintf('UPDATE %s SET (...) WHERE (...);', $this->TABLE_NAME),
                 params: ['set' => $rowsValues, 'where' => $conditions],
-                operation: fn (): bool => $db->update($this->TABLE_NAME, $rowsValues, $conditions),
-                outcomeResolver: static fn (bool $ok): array => [
-                    'success' => $ok,
-                    'affected_rows' => $ok ? 1 : 0,
-                ]
+                durationMs: (\hrtime(true) - $start) / 1_000_000,
+                affectedRows: $sw ? 1 : 0,
+                success: $sw,
+                transactionId: $txId
             );
 
-            return $sw
-                ? $this->fetchSingle($id, $columnName, includeDeleted: false)
-                : ['error' => $db->getPublicError()];
+            if (!$sw) {
+                $logger->rollback('Operation failed or affected 0 rows', $txId);
+                return $this->updateFailureError($db);
+            }
+
+            $row = $this->fetchSingle($id, $columnName, includeDeleted: false, transactionId: $txId);
+            $logger->commit($txId);
+            return $row;
         }
 
-        $idProcess = $this->executeLogged(
-            process: 'model.saveById.insert',
+        $logger = $this->logger();
+        $context = $logger->start('model.saveById.insert', ['table' => $this->TABLE_NAME]);
+        $txId = $context->getTransactionId();
+        $start = \hrtime(true);
+
+        try {
+            $idProcess = $db->insert($this->TABLE_NAME, $rowsValues, $columnName);
+        } catch (\Throwable $e) {
+            $logger->fail($e, $txId, rolledBack: false);
+            throw $e;
+        }
+
+        $logger->recordQuery(
             sql: \sprintf('INSERT INTO %s (...) VALUES (...) RETURNING %s;', $this->TABLE_NAME, $columnName),
             params: $rowsValues,
-            operation: fn (): int => $db->insert($this->TABLE_NAME, $rowsValues, $columnName),
-            outcomeResolver: static fn (int $insertedId): array => [
-                'success' => $insertedId !== 0,
-                'affected_rows' => $insertedId !== 0 ? 1 : 0,
-            ]
+            durationMs: (\hrtime(true) - $start) / 1_000_000,
+            affectedRows: $idProcess !== 0 ? 1 : 0,
+            success: $idProcess !== 0,
+            transactionId: $txId
         );
 
-        return $idProcess !== 0
-            ? $this->fetchSingle($idProcess, $columnName, includeDeleted: false)
-            : ['error' => $db->getPublicError()];
+        if ($idProcess === 0) {
+            $logger->rollback('Insert failed', $txId);
+            return ['error' => $db->getPublicError()];
+        }
+
+        $row = $this->fetchSingle($idProcess, $columnName, includeDeleted: false, transactionId: $txId);
+        $logger->commit($txId);
+        return $row;
     }
 
     /**
@@ -296,20 +382,35 @@ abstract class Model
 
         $db = $this->db();
         $conditions = $this->buildConditions($whereValues);
-        $sw = $this->executeLogged(
-            process: 'model.updateAndFind',
+        $logger = $this->logger();
+        $context = $logger->start('model.updateAndFind', ['table' => $this->TABLE_NAME]);
+        $txId = $context->getTransactionId();
+        $start = \hrtime(true);
+
+        try {
+            $sw = $db->update($this->TABLE_NAME, $filteredSet, $conditions);
+        } catch (\Throwable $e) {
+            $logger->fail($e, $txId, rolledBack: false);
+            throw $e;
+        }
+
+        $logger->recordQuery(
             sql: \sprintf('UPDATE %s SET (...) WHERE (...);', $this->TABLE_NAME),
             params: ['set' => $filteredSet, 'where' => $conditions],
-            operation: fn (): bool => $db->update($this->TABLE_NAME, $filteredSet, $conditions),
-            outcomeResolver: static fn (bool $ok): array => [
-                'success' => $ok,
-                'affected_rows' => $ok ? 1 : 0,
-            ]
+            durationMs: (\hrtime(true) - $start) / 1_000_000,
+            affectedRows: $sw ? 1 : 0,
+            success: $sw,
+            transactionId: $txId
         );
 
-        return $sw
-            ? $this->fetchSingle($findValueId, $findColumnName, includeDeleted: false)
-            : ['error' => $db->getPublicError()];
+        if (!$sw) {
+            $logger->rollback('Operation failed or affected 0 rows', $txId);
+            return $this->updateFailureError($db);
+        }
+
+        $row = $this->fetchSingle($findValueId, $findColumnName, includeDeleted: false, transactionId: $txId);
+        $logger->commit($txId);
+        return $row;
     }
 
     /**
@@ -462,10 +563,7 @@ abstract class Model
                 sql: $query,
                 params: [],
                 operation: static fn (): array => $db->fetchAll($query),
-                outcomeResolver: static fn (array $result): array => [
-                    'success' => true,
-                    'affected_rows' => \count($result),
-                ]
+                outcomeResolver: fn (array $result): array => $this->resolveSelectOutcome($db, $result)
             );
 
             return isset($rows[0]) ? $this->stripHiddenColumns($rows[0]) : [];
@@ -477,10 +575,7 @@ abstract class Model
             sql: $query,
             params: [$column => $value],
             operation: static fn (): array => $db->fetchAllParams($query, [$value]),
-            outcomeResolver: static fn (array $result): array => [
-                'success' => true,
-                'affected_rows' => \count($result),
-            ]
+            outcomeResolver: fn (array $result): array => $this->resolveSelectOutcome($db, $result)
         );
 
         return isset($rows[0]) ? $this->stripHiddenColumns($rows[0]) : [];
@@ -503,10 +598,7 @@ abstract class Model
                 sql: $query,
                 params: [],
                 operation: static fn (): array => $db->fetchAll($query),
-                outcomeResolver: static fn (array $result): array => [
-                    'success' => true,
-                    'affected_rows' => \count($result),
-                ]
+                outcomeResolver: fn (array $result): array => $this->resolveSelectOutcome($db, $result)
             );
 
             return isset($rows[0]) ? $this->stripHiddenColumns($rows[0]) : [];
@@ -518,10 +610,7 @@ abstract class Model
             sql: $query,
             params: [$column => $value],
             operation: static fn (): array => $db->fetchAllParams($query, [$value]),
-            outcomeResolver: static fn (array $result): array => [
-                'success' => true,
-                'affected_rows' => \count($result),
-            ]
+            outcomeResolver: fn (array $result): array => $this->resolveSelectOutcome($db, $result)
         );
 
         return isset($rows[0]) ? $this->stripHiddenColumns($rows[0]) : [];
@@ -545,10 +634,7 @@ abstract class Model
             sql: $query,
             params: [],
             operation: static fn (): array => $db->fetchAll($query),
-            outcomeResolver: static fn (array $result): array => [
-                'success' => true,
-                'affected_rows' => \count($result),
-            ]
+            outcomeResolver: fn (array $result): array => $this->resolveSelectOutcome($db, $result)
         );
 
         return $this->HIDDEN_COLUMNS === []
@@ -571,10 +657,7 @@ abstract class Model
             sql: $query,
             params: [],
             operation: static fn (): array => $db->fetchAll($query),
-            outcomeResolver: static fn (array $result): array => [
-                'success' => true,
-                'affected_rows' => \count($result),
-            ]
+            outcomeResolver: fn (array $result): array => $this->resolveSelectOutcome($db, $result)
         );
 
         return $this->HIDDEN_COLUMNS === []
@@ -584,26 +667,43 @@ abstract class Model
 
     /**
      * Internal single-row fetch used after save()/saveById()/updateAndFind()
-     * so each public write operation logs a single transaction entry.
+     * so each public write operation logs both write and follow-up SELECT in one transaction.
      *
      * @return array<int|string, mixed>
      */
-    private function fetchSingle(mixed $value, string $column, bool $includeDeleted): array
-    {
+    private function fetchSingle(
+        mixed $value,
+        string $column,
+        bool $includeDeleted,
+        ?string $transactionId = null
+    ): array {
         $this->assertAllowedColumn($column);
         $db = $this->db();
         $quotedTable = $db->quoteIdentifier($this->TABLE_NAME);
         $quotedColumn = $db->quoteIdentifier($column);
         $softDeleteClause = (!$includeDeleted && $this->SOFT_DELETE) ? ' AND "soft_delete" IS FALSE' : '';
 
+        $start = \hrtime(true);
         if ($value === null) {
             $query = \sprintf('SELECT * FROM %s WHERE %s IS NULL%s;', $quotedTable, $quotedColumn, $softDeleteClause);
             $rows = $db->fetchAll($query);
-            return isset($rows[0]) ? $this->stripHiddenColumns($rows[0]) : [];
+            $params = [];
+        } else {
+            $query = \sprintf('SELECT * FROM %s WHERE %s = $1%s;', $quotedTable, $quotedColumn, $softDeleteClause);
+            $rows = $db->fetchAllParams($query, [$value]);
+            $params = [$column => $value];
         }
 
-        $query = \sprintf('SELECT * FROM %s WHERE %s = $1%s;', $quotedTable, $quotedColumn, $softDeleteClause);
-        $rows = $db->fetchAllParams($query, [$value]);
+        $outcome = $this->resolveSelectOutcome($db, $rows);
+        $this->logger()->recordQuery(
+            sql: $query,
+            params: $params,
+            durationMs: (\hrtime(true) - $start) / 1_000_000,
+            affectedRows: $outcome['affected_rows'],
+            success: $outcome['success'],
+            transactionId: $transactionId
+        );
+
         return isset($rows[0]) ? $this->stripHiddenColumns($rows[0]) : [];
     }
 

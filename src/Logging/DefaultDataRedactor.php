@@ -149,7 +149,7 @@ final class DefaultDataRedactor implements DataRedactor
         $result = $redacted ?? $result;
 
         $redacted = \preg_replace(
-            '#([a-zA-Z][a-zA-Z0-9+.-]*://[^:/\s@]+):[^@\s]+@#',
+            '#([a-zA-Z][a-zA-Z0-9+.-]*://[^:/\s@]+):[^\s/]+@(?=[^\s/@:]+(?::\d+)?(?:/|\?|$|\s))#',
             '$1:' . self::REDACTED . '@',
             $result
         );

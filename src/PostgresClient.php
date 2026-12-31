@@ -111,6 +111,12 @@ class PostgresClient implements DatabaseClient
         }
 
         $this->connection = false;
+        $this->initialized = false;
+        $this->lastConnectionError = 'PostgreSQL connection was lost';
+        $this->logger?->error('PostgreSQL connection lost', [
+            'dsn' => $this->configProvider->getRedactedConnectionString(),
+            'error' => $this->lastConnectionError,
+        ]);
         return null;
     }
 
@@ -243,7 +249,14 @@ class PostgresClient implements DatabaseClient
             return 0;
         }
 
-        return (int) $insertRow[0];
+        $rawId = $insertRow[0];
+        if (\preg_match('/^-?[0-9]+$/', $rawId) !== 1) {
+            throw new \UnexpectedValueException(
+                \sprintf('Inserted primary key "%s" is not an integer.', $pk)
+            );
+        }
+
+        return (int) $rawId;
     }
 
     /**

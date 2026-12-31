@@ -187,7 +187,7 @@ class Dotenv implements ConnectionConfigProvider
             database: $database,
             password: \array_key_exists('DB_PASSWORD', $source) ? $source['DB_PASSWORD'] : self::DEFAULT_PASSWORD,
             host: $host,
-            port: $port,
+            port: DatabaseConfig::normalizePort($port),
             username: $username,
             sslMode: DatabaseConfig::normalizeSslMode($rawSslMode),
             connectTimeout: DatabaseConfig::normalizePositiveInt($rawConnectTimeout, 'DB_CONNECT_TIMEOUT'),
@@ -244,7 +244,7 @@ class Dotenv implements ConnectionConfigProvider
 
     private function resolveEnvFile(): ?string
     {
-        $configuredPath = $this->instanceEnvFilePath ?? self::$envFilePath;
+        $configuredPath = $this->instanceEnvFilePath;
         if ($configuredPath !== null) {
             if (!\is_file($configuredPath) || !\is_readable($configuredPath)) {
                 throw new \RuntimeException(

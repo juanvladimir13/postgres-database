@@ -23,7 +23,9 @@ final class TransactionContextRegistry
      */
     public function start(string $processName, array $origin = [], array $metadata = []): TransactionContext
     {
-        $email = $this->stack === [] ? $this->processEmail : $this->stack[0]->getEmail();
+        $email = $this->stack === []
+            ? $this->processEmail
+            : $this->stack[\count($this->stack) - 1]->getEmail();
         if ($this->stack === []) {
             $this->processEmail = null;
         }
